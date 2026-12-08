@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs';
+import { writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -10,9 +11,15 @@ import { join } from 'node:path';
  * This half owns a single JSON document plus a Server-Sent-Events channel so
  * every open workbench converges on the same layout:
  *
- *   GET  /api/inspiration-workbench/layout   → { rev, updatedAt, layout }
- *   PUT  /api/inspiration-workbench/layout   → store layout, bump rev, broadcast
- *   GET  /api/inspiration-workbench/events   → SSE { rev } on every change
+ *   GET  /api/inspiration-workbench/layout   → { rev, updatedAt, layout, issue }
+ *   PUT  /api/inspiration-workbench/layout   → store document, bump rev, broadcast
+ *   GET  /api/inspiration-workbench/events   → SSE { rev, kind } on every change
+ *
+ * Durability: writes go through a temp file + rename, the previous good document
+ * is kept as `.bak`, and a corrupt primary falls back to that backup. Write
+ * failures are broadcast as `save-error` frames so clients can surface them.
+ * PUTs may carry `expectedRev`; a mismatch answers 409 so the writer can merge
+ * and retry instead of silently clobbering another window.
  *
  * Failure policy: every endpoint degrades to "no answer" (404/500) and the
  * client simply keeps using its localStorage copy, so a Host without a web
@@ -23,8 +30,10 @@ const API_PREFIX = '/api/inspiration-workbench';
 
 /** The Host exposes the web server through a Cordis service; declare it up front. */
 export const inject = ['webServer'];
-const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_BODY_BYTES = 8 * 1024 * 1024;
 const SAVE_DEBOUNCE_MS = 250;
+const TASK_CAP = 500;
+const FLOW_CAP = 1000;
 
 function dataFilePath() {
   const home = process.env.DSH_HOME || join(homedir(), '.dsh');
@@ -41,28 +50,45 @@ export function createStore(filePath = dataFilePath()) {
   let activeCanvas = null;
   let tasks = [];
   let flowEvents = [];
+  /** Deleted canvas ids kept so union merges cannot resurrect them. */
+  let canvasTombstones = [];
   const listeners = new Set();
   let saveTimer = null;
   let loading = null;
+  let loadIssue = null;
+  let saveError = null;
 
-  /** Read the document once; later reads must not reuse this snapshot. */
+  function parseDocument(text) {
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object') throw new Error('bad document');
+    return parsed;
+  }
+
+  function adopt(parsed) {
+    if (parsed.layout) layout = parsed.layout;
+    updatedAt = Number(parsed.updatedAt) || 0;
+    rev = Number(parsed.rev) || 0;
+    if (Array.isArray(parsed.canvases)) canvases = parsed.canvases;
+    if (typeof parsed.activeCanvas === 'string') activeCanvas = parsed.activeCanvas;
+    if (Array.isArray(parsed.tasks)) tasks = parsed.tasks.slice(-TASK_CAP);
+    if (Array.isArray(parsed.flowEvents)) flowEvents = parsed.flowEvents.slice(-FLOW_CAP);
+    if (Array.isArray(parsed.canvasTombstones)) canvasTombstones = parsed.canvasTombstones.slice(-50);
+  }
+
+  /** Read the document once; a corrupt primary falls back to the last good backup. */
   async function ensureLoaded() {
     if (!loading) {
       loading = (async () => {
         try {
-          const text = await fs.readFile(filePath, 'utf8');
-          const parsed = JSON.parse(text);
-          if (parsed && typeof parsed === 'object' && parsed.layout) layout = parsed.layout;
-          if (parsed && typeof parsed === 'object') {
-            updatedAt = Number(parsed.updatedAt) || 0;
-            rev = Number(parsed.rev) || 0;
-          }
-          if (parsed && Array.isArray(parsed.canvases)) canvases = parsed.canvases;
-          if (parsed && typeof parsed.activeCanvas === 'string') activeCanvas = parsed.activeCanvas;
-          if (parsed && Array.isArray(parsed.tasks)) tasks = parsed.tasks.slice(-200);
-          if (parsed && Array.isArray(parsed.flowEvents)) flowEvents = parsed.flowEvents.slice(-500);
+          adopt(parseDocument(await fs.readFile(filePath, 'utf8')));
         } catch {
-          /* first run, or the document is unreadable: start empty */
+          try {
+            adopt(parseDocument(await fs.readFile(filePath + '.bak', 'utf8')));
+            loadIssue = 'recovered';
+          } catch {
+            /* first run, or both copies unreadable: start empty and say so */
+            loadIssue = 'empty';
+          }
         }
       })();
     }
@@ -70,7 +96,7 @@ export function createStore(filePath = dataFilePath()) {
   }
 
   function snapshot() {
-    return { layout, updatedAt, rev };
+    return { layout, updatedAt, rev, issue: loadIssue, saveError };
   }
 
   /**
@@ -82,14 +108,19 @@ export function createStore(filePath = dataFilePath()) {
     return canvases;
   }
 
-  async function putCanvases(next, active) {
+  function conflict(expectedRev) {
+    return typeof expectedRev === 'number' && expectedRev !== rev;
+  }
+
+  async function putCanvases(next, active, expectedRev) {
     await ensureLoaded();
+    if (conflict(expectedRev)) return { conflict: true, rev, updatedAt };
     canvases = Array.isArray(next) ? next : [];
     activeCanvas = typeof active === 'string' ? active : null;
     updatedAt = Date.now();
     rev += 1;
     scheduleSave();
-    broadcast();
+    broadcast('canvases');
     return { rev, updatedAt };
   }
 
@@ -97,16 +128,34 @@ export function createStore(filePath = dataFilePath()) {
     return { tasks, flowEvents };
   }
 
-  async function putTasks(nextTasks, nextFlowEvents, sourceClientId) {
+  async function putTasks(nextTasks, nextFlowEvents, sourceClientId, expectedRev) {
     await ensureLoaded();
-    tasks = Array.isArray(nextTasks) ? nextTasks.slice(-200) : [];
-    flowEvents = Array.isArray(nextFlowEvents) ? nextFlowEvents.slice(-500) : [];
+    if (conflict(expectedRev)) return { conflict: true, rev, updatedAt };
+    tasks = Array.isArray(nextTasks) ? nextTasks.slice(-TASK_CAP) : [];
+    flowEvents = Array.isArray(nextFlowEvents) ? nextFlowEvents.slice(-FLOW_CAP) : [];
     clientId = typeof sourceClientId === 'string' ? sourceClientId : '';
     updatedAt = Date.now();
     rev += 1;
     scheduleSave();
-    broadcast();
+    broadcast('tasks');
     return { rev, updatedAt };
+  }
+
+  function documentText() {
+    return JSON.stringify({ rev, updatedAt, layout, canvases, activeCanvas, tasks, flowEvents, canvasTombstones });
+  }
+
+  /** Atomic replace: temp write, rotate the previous good file to .bak, rename. */
+  async function writeDocument() {
+    await fs.mkdir(join(filePath, '..'), { recursive: true });
+    const tmp = filePath + '.tmp';
+    await fs.writeFile(tmp, documentText(), 'utf8');
+    try {
+      await fs.rename(filePath, filePath + '.bak');
+    } catch {
+      /* no previous document yet */
+    }
+    await fs.rename(tmp, filePath);
   }
 
   function scheduleSave() {
@@ -114,21 +163,42 @@ export function createStore(filePath = dataFilePath()) {
     saveTimer = setTimeout(async () => {
       saveTimer = null;
       try {
-        await fs.mkdir(join(filePath, '..'), { recursive: true });
-        await fs.writeFile(
-          filePath,
-          JSON.stringify({ rev, updatedAt, layout, canvases, activeCanvas, tasks, flowEvents }),
-          'utf8'
-        );
-      } catch {
-        /* a read-only Host keeps the invariant in memory only */
+        await writeDocument();
+        if (saveError) {
+          saveError = null;
+          broadcast('save-ok');
+        }
+      } catch (error) {
+        saveError = String(error?.message || error);
+        broadcast('save-error');
       }
     }, SAVE_DEBOUNCE_MS);
     saveTimer.unref?.();
   }
 
-  function broadcast() {
-    const payload = 'data: ' + JSON.stringify({ rev, updatedAt, clientId }) + '\n\n';
+  /** Teardown must not drop the last debounce window: flush synchronously. */
+  function flushSync() {
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    try {
+      mkdirSync(join(filePath, '..'), { recursive: true });
+      const tmp = filePath + '.tmp';
+      writeFileSync(tmp, documentText(), 'utf8');
+      try {
+        renameSync(filePath, filePath + '.bak');
+      } catch {
+        /* no previous document yet */
+      }
+      renameSync(tmp, filePath);
+    } catch {
+      /* a read-only Host keeps the invariant in memory only */
+    }
+  }
+
+  function broadcast(kind = 'layout') {
+    const payload = 'data: ' + JSON.stringify({ rev, updatedAt, clientId, kind, saveError }) + '\n\n';
     for (const res of [...listeners]) {
       try {
         res.write(payload);
@@ -138,14 +208,27 @@ export function createStore(filePath = dataFilePath()) {
     }
   }
 
-  async function put(nextLayout, sourceClientId) {
+  /**
+   * Store a whole document section set in one revision. `next` carries the
+   * working layout and, optionally, canvases/tasks so a single client save is
+   * one write, one revision and one broadcast instead of three.
+   */
+  async function put(next, sourceClientId, expectedRev) {
     await ensureLoaded();
-    layout = nextLayout;
+    if (conflict(expectedRev)) return { conflict: true, rev, updatedAt };
+    // Accept both a whole document and a bare layout (legacy direct callers).
+    const doc = next && typeof next === 'object' && 'layout' in next ? next : { layout: next };
+    layout = doc.layout !== undefined ? doc.layout : layout;
+    if (Array.isArray(doc.canvases)) canvases = doc.canvases;
+    if (doc.activeCanvas !== undefined) activeCanvas = typeof doc.activeCanvas === 'string' ? doc.activeCanvas : null;
+    if (Array.isArray(doc.tasks)) tasks = doc.tasks.slice(-TASK_CAP);
+    if (Array.isArray(doc.flowEvents)) flowEvents = doc.flowEvents.slice(-FLOW_CAP);
+    if (Array.isArray(doc.canvasTombstones)) canvasTombstones = doc.canvasTombstones.slice(-50);
     clientId = typeof sourceClientId === 'string' ? sourceClientId : '';
     updatedAt = Date.now();
     rev += 1;
     scheduleSave();
-    broadcast();
+    broadcast('layout');
     return { rev, updatedAt };
   }
 
@@ -154,6 +237,7 @@ export function createStore(filePath = dataFilePath()) {
     snapshot,
     canvases: () => canvasList(),
     active: () => activeCanvas,
+    tombstones: () => canvasTombstones,
     put,
     putCanvases,
     taskState,
@@ -163,7 +247,7 @@ export function createStore(filePath = dataFilePath()) {
       return () => listeners.delete(res);
     },
     dispose() {
-      if (saveTimer) clearTimeout(saveTimer);
+      flushSync();
       for (const res of listeners) {
         try {
           res.end();
@@ -183,7 +267,9 @@ function readBody(req, limit) {
     req.on('data', (chunk) => {
       size += chunk.length;
       if (size > limit) {
-        reject(new Error('payload too large'));
+        const error = new Error('payload too large');
+        error.code = 413;
+        reject(error);
         req.destroy();
         return;
       }
@@ -194,7 +280,7 @@ function readBody(req, limit) {
   });
 }
 
-/** The workbench panel is only reachable from an authenticated page. */
+/** The workbench panel is only reachable from an authenticated page; fail closed. */
 function authorize(ctx, req, res) {
   let connection;
   try {
@@ -202,10 +288,19 @@ function authorize(ctx, req, res) {
   } catch {
     connection = undefined;
   }
-  const rejection = connection?.requestRejection?.(req);
+  if (!connection?.requestRejection) {
+    res.writeHead(401, { 'content-type': 'text/plain' }).end('Unauthorized');
+    return false;
+  }
+  const rejection = connection.requestRejection(req);
   if (rejection === undefined) return true;
   res.writeHead(rejection, { 'content-type': 'text/plain' }).end(rejection === 401 ? 'Unauthorized' : 'Forbidden');
   return false;
+}
+
+function sendJson(res, code, body) {
+  res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  res.end(JSON.stringify(body));
 }
 
 export function apply(ctx) {
@@ -226,15 +321,17 @@ export function apply(ctx) {
 
         if (route === '/layout' || route === '/layout/') {
           if (req.method === 'GET') {
-            res.setHeader('content-type', 'application/json');
-            res.setHeader('cache-control', 'no-store');
             store
               .ensureLoaded()
               .then(() => {
                 const current = store.snapshot();
-                res.end(
-                  JSON.stringify({ rev: current.rev, updatedAt: current.updatedAt, layout: current.layout })
-                );
+                sendJson(res, 200, {
+                  rev: current.rev,
+                  updatedAt: current.updatedAt,
+                  layout: current.layout,
+                  issue: current.issue,
+                  saveError: current.saveError,
+                });
               })
               .catch(() => res.writeHead(500).end());
             return;
@@ -247,11 +344,10 @@ export function apply(ctx) {
                   res.writeHead(400).end('bad layout');
                   return;
                 }
-                const result = await store.put(parsed.layout, parsed.clientId);
-                res.setHeader('content-type', 'application/json');
-                res.end(JSON.stringify(result));
+                const result = await store.put(parsed, parsed.clientId, parsed.expectedRev);
+                sendJson(res, result.conflict ? 409 : 200, result);
               })
-              .catch(() => res.writeHead(400).end('bad request'));
+              .catch((error) => res.writeHead(error?.code === 413 ? 413 : 400).end(error?.code === 413 ? 'payload too large' : 'bad request'));
             return;
           }
           res.writeHead(405, { allow: 'GET, PUT' }).end();
@@ -260,13 +356,14 @@ export function apply(ctx) {
 
         if (route === '/canvases' || route === '/canvases/') {
           if (req.method === 'GET') {
-            res.setHeader('content-type', 'application/json');
-            res.setHeader('cache-control', 'no-store');
             store
               .ensureLoaded()
-              .then(() => store.snapshot())
               .then(() => {
-                res.end(JSON.stringify({ canvases: store.canvases(), activeCanvas: store.active() }));
+                sendJson(res, 200, {
+                  canvases: store.canvases(),
+                  activeCanvas: store.active(),
+                  tombstones: store.tombstones(),
+                });
               })
               .catch(() => res.writeHead(500).end());
             return;
@@ -279,11 +376,10 @@ export function apply(ctx) {
                   res.writeHead(400).end('bad canvases');
                   return;
                 }
-                const result = await store.putCanvases(parsed.canvases, parsed.activeCanvas);
-                res.setHeader('content-type', 'application/json');
-                res.end(JSON.stringify(result));
+                const result = await store.putCanvases(parsed.canvases, parsed.activeCanvas, parsed.expectedRev);
+                sendJson(res, result.conflict ? 409 : 200, result);
               })
-              .catch(() => res.writeHead(400).end('bad request'));
+              .catch((error) => res.writeHead(error?.code === 413 ? 413 : 400).end('bad request'));
             return;
           }
           res.writeHead(405, { allow: 'GET, PUT' }).end();
@@ -292,21 +388,17 @@ export function apply(ctx) {
 
         if (route === '/tasks' || route === '/tasks/') {
           if (req.method === 'GET') {
-            res.setHeader('content-type', 'application/json');
-            res.setHeader('cache-control', 'no-store');
             store
               .ensureLoaded()
               .then(() => {
                 const current = store.snapshot();
                 const state = store.taskState();
-                res.end(
-                  JSON.stringify({
-                    rev: current.rev,
-                    updatedAt: current.updatedAt,
-                    tasks: state.tasks,
-                    flowEvents: state.flowEvents,
-                  })
-                );
+                sendJson(res, 200, {
+                  rev: current.rev,
+                  updatedAt: current.updatedAt,
+                  tasks: state.tasks,
+                  flowEvents: state.flowEvents,
+                });
               })
               .catch(() => res.writeHead(500).end());
             return;
@@ -319,11 +411,10 @@ export function apply(ctx) {
                   res.writeHead(400).end('bad tasks');
                   return;
                 }
-                const result = await store.putTasks(parsed.tasks, parsed.flowEvents, parsed.clientId);
-                res.setHeader('content-type', 'application/json');
-                res.end(JSON.stringify(result));
+                const result = await store.putTasks(parsed.tasks, parsed.flowEvents, parsed.clientId, parsed.expectedRev);
+                sendJson(res, result.conflict ? 409 : 200, result);
               })
-              .catch(() => res.writeHead(400).end('bad request'));
+              .catch((error) => res.writeHead(error?.code === 413 ? 413 : 400).end('bad request'));
             return;
           }
           res.writeHead(405, { allow: 'GET, PUT' }).end();
@@ -342,7 +433,7 @@ export function apply(ctx) {
           });
           res.write('retry: 3000\n\n');
           store.ensureLoaded().then(() => {
-            res.write('data: ' + JSON.stringify({ rev: store.snapshot().rev, clientId: '' }) + '\n\n');
+            res.write('data: ' + JSON.stringify({ rev: store.snapshot().rev, clientId: '', kind: 'hello' }) + '\n\n');
           });
           const unsubscribe = store.subscribe(res);
           const ping = setInterval(() => {

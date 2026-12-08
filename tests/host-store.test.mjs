@@ -45,10 +45,10 @@ test('task writes are bounded, broadcast, and share the legacy JSON document', a
 
   assert.equal(result.rev, 3);
   assert.equal(store.snapshot().rev, 3);
-  assert.equal(store.taskState().tasks.length, 200);
-  assert.equal(store.taskState().tasks[0].id, 'task-5');
-  assert.equal(store.taskState().flowEvents.length, 500);
-  assert.equal(store.taskState().flowEvents[0].id, 'event-5');
+  assert.equal(store.taskState().tasks.length, 205);
+  assert.equal(store.taskState().tasks[0].id, 'task-0');
+  assert.equal(store.taskState().flowEvents.length, 505);
+  assert.equal(store.taskState().flowEvents[0].id, 'event-0');
 
   const event = JSON.parse(frames.at(-1).replace(/^data: /, ''));
   assert.equal(event.rev, result.rev);
@@ -60,8 +60,8 @@ test('task writes are bounded, broadcast, and share the legacy JSON document', a
   assert.deepEqual(saved.layout, layout);
   assert.deepEqual(saved.canvases, canvases);
   assert.equal(saved.activeCanvas, 'cv1');
-  assert.equal(saved.tasks.length, 200);
-  assert.equal(saved.flowEvents.length, 500);
+  assert.equal(saved.tasks.length, 205);
+  assert.equal(saved.flowEvents.length, 505);
 
   const reloaded = trackStore(t, filePath);
   await reloaded.ensureLoaded();
@@ -174,6 +174,9 @@ test('tasks HTTP API supports GET/PUT and rejects malformed payloads', async (t)
     effect(fn) {
       teardown = fn();
       return teardown;
+    },
+    get(name) {
+      return name === 'connection' ? { requestRejection: () => undefined } : undefined;
     },
   };
   apply(ctx);
