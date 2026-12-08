@@ -87,12 +87,15 @@ export function createModelMenu(deps) {
             '<span class="iwb-model-main"><span class="iwb-model-name"></span>' +
             (model.description ? '<span class="iwb-model-desc"></span>' : '') +
             '</span>' +
-            (selected && model.reasoning?.efforts?.length
-              ? '<span class="iwb-model-sub">' + t('model.effortCurrent').replace('{name}', effortName(model, current.reasoningEffort || model.reasoning.defaultEffort)) + '</span>'
-              : model.reasoning?.efforts?.length
-                ? '<span class="iwb-model-sub">' + t('model.effortCount').replace('{n}', String(model.reasoning.efforts.length)) + '</span>'
-                : '') +
+            (model.reasoning?.efforts?.length ? '<span class="iwb-model-sub"></span>' : '') +
             (selected ? '<span class="iwb-check">✓</span>' : '<span class="iwb-check"></span>');
+          // Remote catalog names are data: never interpolate them into markup.
+          const sub = row.querySelector('.iwb-model-sub');
+          if (sub) {
+            sub.textContent = selected
+              ? t('model.effortCurrent').replace('{name}', effortName(model, current.reasoningEffort || model.reasoning.defaultEffort))
+              : t('model.effortCount').replace('{n}', String(model.reasoning.efforts.length));
+          }
           row.querySelector('.iwb-model-name').textContent = model.name || model.id;
           if (model.description) row.querySelector('.iwb-model-desc').textContent = model.description;
           row.addEventListener('click', (event) => {
@@ -501,6 +504,8 @@ export function createSettingsMenu(deps) {
     wheelLabel.textContent = t('settings.chainWheel');
     wheelRow.append(wheelBox, wheelLabel);
 
+    const sizeGroup = el('div', 'iwb-model-group');
+    sizeGroup.textContent = t('settings.sizeGroup');
     const sizeRow = el('div', 'iwb-settings-actions');
     const sizes = [
       { id: 'compact', w: 340, h: 380 },
@@ -511,6 +516,7 @@ export function createSettingsMenu(deps) {
       const btn = el('button', 'iwb-btn');
       btn.type = 'button';
       btn.textContent = t('settings.size.' + preset.id);
+      btn.setAttribute('aria-pressed', String((state.cards[0]?.w || 420) === preset.w));
       btn.addEventListener('click', () => {
         applySizePreset(preset);
         closeSettings();
@@ -544,9 +550,9 @@ export function createSettingsMenu(deps) {
     resetBtn.type = 'button';
     resetBtn.textContent = t('settings.reset');
     resetBtn.addEventListener('click', () => {
-      resetLayout();
-      closeSettings();
-      toast(t('settings.resetDone'));
+      void resetLayout().then((done) => {
+        if (done) closeSettings();
+      });
     });
     fileRow.append(exportBtn, importBtn, resetBtn);
 
@@ -560,7 +566,7 @@ export function createSettingsMenu(deps) {
       shortcuts.appendChild(line);
     }
 
-    pop.append(head, row, hintNode, wheelRow, sizeRow, fileRow, shortcuts, importInput);
+    pop.append(head, row, hintNode, wheelRow, sizeGroup, sizeRow, fileRow, shortcuts, importInput);
 
     const rect = anchor.getBoundingClientRect();
     pop.style.left = Math.round(rect.left) + 'px';

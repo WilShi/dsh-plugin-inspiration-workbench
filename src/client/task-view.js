@@ -5,6 +5,7 @@ const STATUS_RANK = Object.fromEntries(STATUS_ORDER.map((status, index) => [stat
 const PRIORITY_RANK = { urgent: 0, high: 1, normal: 2, medium: 2, low: 3 };
 
 const COPY = {
+  cancelBusy: ['取消', 'Cancel'],
   title: ['任务中心', 'Task center'],
   scan: ['整理会话', 'Organize sessions'],
   plan: ['规划需求', 'Plan requirement'],
@@ -193,8 +194,8 @@ export function createTaskView({ host, t, el, getSnapshot, actions = {}, toast }
     if (html != null) node.innerHTML = html;
     return node;
   });
-  const localeTitle = typeof t === 'function' ? t('title') : '';
-  const english = /inspiration|english/i.test(localeTitle) || /^en(?:-|$)/i.test(doc.documentElement?.lang || '');
+  // Locale comes from the host dictionary probe, not from guessing the title.
+  const english = (typeof t === 'function' && t('probe.locale') === 'en') || /^en(?:-|$)/i.test(doc.documentElement?.lang || '');
   const copy = (key, variables = {}) => {
     const translationKey = 'task.' + key;
     let value = typeof t === 'function' ? t(translationKey) : '';
@@ -765,9 +766,10 @@ export function createTaskView({ host, t, el, getSnapshot, actions = {}, toast }
       sessionList.appendChild(empty);
     }
     for (const sessionId of task.sessionIds) {
-      const chip = button(sessionId, {
+      const sessionTitle = actions.sessionTitle?.(sessionId) || sessionId;
+      const chip = button(sessionTitle, {
         icon: 'open', className: 'iwb-task-chip', taskId: task.id,
-        title: copy('openSession') + ' · ' + sessionId,
+        title: copy('openSession') + ' · ' + sessionTitle,
       });
       chip.addEventListener('click', () => { void runTaskAction(task, 'openSession', [sessionId]); });
       sessionList.appendChild(chip);
@@ -902,10 +904,21 @@ export function createTaskView({ host, t, el, getSnapshot, actions = {}, toast }
     }
   }
 
+  const aborters = new Map();
   async function runBusy(key, operation, options = {}) {
     if (disposed || busy.has(key)) return { ok: false, cancelled: true };
     const dialog = options.dialog || null;
+    const controller = new AbortController();
+    aborters.set(key, controller);
     busy.add(key);
+    if (dialog && !dialog.footer.querySelector('[data-cancel-busy]')) {
+      const cancelBtn = button(copy('cancelBusy'), { async: false });
+      cancelBtn.dataset.cancelBusy = 'true';
+      cancelBtn.addEventListener('click', () => {
+        for (const busyKey of dialogBusy.get(dialog.dialog) || []) aborters.get(busyKey)?.abort();
+      });
+      dialog.footer.appendChild(cancelBtn);
+    }
     if (dialog) {
       const keys = dialogBusy.get(dialog.dialog) || new Set();
       keys.add(key);
@@ -914,7 +927,7 @@ export function createTaskView({ host, t, el, getSnapshot, actions = {}, toast }
     clearError(dialog);
     syncBusy();
     try {
-      const value = await Promise.resolve().then(operation);
+      const value = await Promise.resolve().then(() => operation(controller.signal));
       if (value && value.ok === false) throw new Error(errorText(value.error) || copy('actionFailed'));
       if (options.refresh && !disposed) await refresh();
       return { ok: true, value };
@@ -931,9 +944,11 @@ export function createTaskView({ host, t, el, getSnapshot, actions = {}, toast }
       return { ok: false, error };
     } finally {
       busy.delete(key);
+      aborters.delete(key);
       if (dialog) {
         const keys = dialogBusy.get(dialog.dialog);
         keys?.delete(key);
+        if (!keys?.size) dialog.footer.querySelector('[data-cancel-busy]')?.remove();
       }
       syncBusy();
     }
@@ -1011,7 +1026,7 @@ export function createTaskView({ host, t, el, getSnapshot, actions = {}, toast }
     } catch {
       dialog.setAttribute('open', '');
     }
-    const focusTarget = dialog.querySelector('[autofocus]') || dialog.querySelector('textarea, input, select, button');
+    const focusTarget = dialog.querySelector('[autofocus]') || dialog.body?.querySelector('textarea, input, select') || dialog.footer?.querySelector('.primary') || dialog.querySelector('button');
     focusTarget?.focus({ preventScroll: true });
     return entry;
   }
@@ -1073,8 +1088,10 @@ export function createTaskView({ host, t, el, getSnapshot, actions = {}, toast }
       allLabel.append(all, allText);
       all.addEventListener('change', () => {
         model.selectedSessions = all.checked ? new Set(model.sessions.map((session) => session.id)) : new Set();
-        renderSessions();
-        dialog.body.querySelector('.iwb-task-select-all input')?.focus({ preventScroll: true });
+        dialog.body.querySelectorAll('.iwb-task-session-item input').forEach((input, i) => {
+          input.checked = model.selectedSessions.has(model.sessions[i]?.id);
+        });
+        updateSessionSelectionUI();
       });
       const aiLabel = make('label', 'iwb-task-check');
       const ai = make('input');
@@ -1096,7 +1113,7 @@ export function createTaskView({ host, t, el, getSnapshot, actions = {}, toast }
         checkbox.addEventListener('change', () => {
           if (checkbox.checked) model.selectedSessions.add(session.id);
           else model.selectedSessions.delete(session.id);
-          renderSessions();
+          updateSessionSelectionUI();
           const index = model.sessions.findIndex((item) => item.id === session.id);
           dialog.body.querySelectorAll('.iwb-task-session-item input')[index]?.focus({ preventScroll: true });
         });
@@ -1110,6 +1127,19 @@ export function createTaskView({ host, t, el, getSnapshot, actions = {}, toast }
         list.appendChild(label);
       }
       dialog.body.appendChild(list);
+    }
+
+    // In-place selection sync: rebuilding the whole list jumped scroll to top.
+    function updateSessionSelectionUI() {
+      const intro = dialog.body.querySelector('.iwb-task-dialog-intro');
+      if (intro) intro.textContent = copy('scanIntro') + ' · ' + copy('selected', { n: model.selectedSessions.size });
+      const all = dialog.body.querySelector('.iwb-task-select-all input');
+      if (all) {
+        all.checked = model.selectedSessions.size === model.sessions.length && model.sessions.length > 0;
+        all.indeterminate = model.selectedSessions.size > 0 && model.selectedSessions.size < model.sessions.length;
+      }
+      const run = dialog.footer.querySelector('[data-busy-key="scan:run"]');
+      if (run) staticDisabled(run, model.selectedSessions.size === 0);
     }
 
     function renderSessions() {
@@ -1199,7 +1229,8 @@ export function createTaskView({ host, t, el, getSnapshot, actions = {}, toast }
         return;
       }
       model.sessions = normalizeSessions(outcome.value);
-      model.selectedSessions = new Set(model.sessions.slice(0, 12).map((session) => session.id));
+      // Never pre-check sessions: a full AI scan must be an explicit choice.
+      model.selectedSessions = new Set();
       renderSessions();
       dialog.body.querySelector('.iwb-task-session-item input')?.focus({ preventScroll: true });
     }
@@ -1216,9 +1247,10 @@ export function createTaskView({ host, t, el, getSnapshot, actions = {}, toast }
       model.phase = 'scanning';
       dialog.body.replaceChildren(stateBlock('loading', copy('scanning')));
       dialog.footer.replaceChildren();
-      const outcome = await runBusy('scan:run', () => requireAction('scan')({
+      const outcome = await runBusy('scan:run', (signal) => requireAction('scan')({
         sessionIds: [...model.selectedSessions],
         useAI: model.useAI,
+        signal,
       }), { dialog, refresh: false });
       if (!dialog.isOpen()) return;
       if (!outcome.ok) {
@@ -1474,8 +1506,21 @@ export function createTaskView({ host, t, el, getSnapshot, actions = {}, toast }
         }
         for (const candidate of removed) model.selectedDrafts.delete(candidate);
       }
-      renderPlan();
-      dialog.body.querySelectorAll('.iwb-task-plan-node input')[index]?.focus({ preventScroll: true });
+      updatePlanSelectionUI();
+    }
+
+    // In-place selection sync keeps scroll position and focus stable.
+    function updatePlanSelectionUI() {
+      const intro = dialog.body.querySelector('.iwb-task-dialog-intro');
+      if (intro) intro.textContent = copy('planReview') + ' · ' + copy('selected', { n: model.selectedDrafts.size });
+      dialog.body.querySelectorAll('.iwb-task-plan-node input').forEach((input, i) => {
+        input.checked = model.selectedDrafts.has(i);
+      });
+      const all = dialog.body.querySelector('.iwb-task-select-all input');
+      if (all) {
+        all.checked = model.drafts.length > 0 && model.selectedDrafts.size === model.drafts.length;
+        all.indeterminate = model.selectedDrafts.size > 0 && model.selectedDrafts.size < model.drafts.length;
+      }
     }
 
     function renderPlan() {
@@ -1567,11 +1612,12 @@ export function createTaskView({ host, t, el, getSnapshot, actions = {}, toast }
       }
       dialog.body.replaceChildren(stateBlock('loading', copy('planning')));
       dialog.footer.replaceChildren();
-      const outcome = await runBusy('plan:generate', () => requireAction('plan')({
+      const outcome = await runBusy('plan:generate', (signal) => requireAction('plan')({
         requirement: model.requirement.trim(),
         workspaceId: model.workspaceId.trim() || undefined,
         useAI: model.useAI,
         model: model.modelId ? model.models.find((item) => item.id === model.modelId) : undefined,
+        signal,
       }), { dialog, refresh: false });
       if (!dialog.isOpen()) return;
       if (!outcome.ok) {

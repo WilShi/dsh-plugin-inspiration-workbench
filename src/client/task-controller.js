@@ -387,7 +387,7 @@ export function createTaskController({ adapter, taskStore, flow, t, toast, bridg
     return { models, defaultModel };
   }
 
-  async function scan({ sessionIds, useAI, model }) {
+  async function scan({ sessionIds, useAI, model, signal }) {
     const inspections = await inspectSessions(sessionIds);
     if (!inspections.length) return [];
     const local = localTaskDrafts(inspections);
@@ -399,7 +399,7 @@ export function createTaskController({ adapter, taskStore, flow, t, toast, bridg
       '会话数据：' + JSON.stringify(inspections),
     ].join('\n');
     const workspaceId = adapter.listWorkspaces?.().find((workspace) => workspace.title === inspections[0].workspace)?.id || defaultWorkspaceId();
-    const result = await runTaskAnalysis({ adapter, prompt, workspaceId });
+    const result = await runTaskAnalysis({ adapter, prompt, workspaceId, signal });
     const parsed = parseAIResponse(result.text);
     const drafts = aiTaskDrafts(parsed, inspections);
     if (!drafts.length) {
@@ -409,7 +409,7 @@ export function createTaskController({ adapter, taskStore, flow, t, toast, bridg
     return drafts;
   }
 
-  async function plan({ requirement, workspaceId, useAI, model }) {
+  async function plan({ requirement, workspaceId, useAI, model, signal }) {
     const goal = String(requirement || '').trim();
     if (!goal) throw new Error('先写下你想完成的事情');
     if (!useAI) {
@@ -429,7 +429,7 @@ export function createTaskController({ adapter, taskStore, flow, t, toast, bridg
       const candidate = parsed.plan || parsed.topology || parsed;
       return { candidate, normalized: ensureTopologyDependencies(normalizeTopologyPlan(candidate)) };
     };
-    let result = await runTaskAnalysis({ adapter, prompt, workspaceId: workspaceId || defaultWorkspaceId(), selection: model });
+    let result = await runTaskAnalysis({ adapter, prompt, workspaceId: workspaceId || defaultWorkspaceId(), selection: model, signal });
     let parsedPlan;
     try {
       parsedPlan = parsePlan(result.text);
@@ -439,6 +439,7 @@ export function createTaskController({ adapter, taskStore, flow, t, toast, bridg
         prompt: prompt + '\n上一次输出无法解析为有效拓扑。请只返回合法 JSON，不要输出 Markdown、解释或多余文字。',
         workspaceId: workspaceId || defaultWorkspaceId(),
         selection: model,
+        signal,
       });
       parsedPlan = parsePlan(result.text);
     }
@@ -489,7 +490,7 @@ export function createTaskController({ adapter, taskStore, flow, t, toast, bridg
     for (const sessionId of task.sessionIds || []) {
       bridge.addSession({ sessionId, title: adapter.titleOf(sessionId) });
     }
-    if (!bridge.saveCanvasAs(task.title || '任务画布')) throw new Error('画布保存失败');
+    if (!(await bridge.saveCanvasAs(task.title || '任务画布'))) throw new Error(t('task.canvasSaveFailed'));
     const canvasId = bridge.getActiveCanvas();
     linkTaskCanvas(task, canvasId);
     bridge.save();
@@ -573,7 +574,7 @@ export function createTaskController({ adapter, taskStore, flow, t, toast, bridg
       task.acceptanceStatus = task.acceptanceStatus || 'pending';
       task.pending = options.start ? [] : ['检查各节点草稿，确认后启动'];
       task.updatedAt = Date.now();
-      if (!bridge.saveCanvasAs(plan.title || task.title)) throw new Error('画布保存失败');
+      if (!(await bridge.saveCanvasAs(plan.title || task.title))) throw new Error(t('task.canvasSaveFailed'));
       const canvasId = bridge.getActiveCanvas();
       task.canvasIds = [...new Set([...(task.canvasIds || []), canvasId])];
       linkTaskCanvas(task, canvasId);
@@ -598,7 +599,7 @@ export function createTaskController({ adapter, taskStore, flow, t, toast, bridg
       // Keep successfully created cards as a recoverable partial work scene.
       if (cards.size) {
         const partialName = (plan.title || '任务画布') + '（部分生成）';
-        bridge.saveCanvasAs(partialName);
+        await bridge.saveCanvasAs(partialName);
         bridge.save();
       }
       throw error;
@@ -626,16 +627,39 @@ export function createTaskController({ adapter, taskStore, flow, t, toast, bridg
       taskStore.updateTask(current.id, { sessionIds: [sessionId] });
     }
     const card = bridge.getCards().find((item) => item.sessionId === sessionId);
-    if (!card) throw new Error('没有找到可续做的会话卡');
-    card.composerDraft = continuationDraft(current);
+    if (!card) throw new Error(t('task.noContinueCard'));
+    const draft = continuationDraft(current);
+    if (card.composerDraft && card.composerDraft.trim() && bridge.confirmChoice) {
+      // Never silently overwrite an unsent draft the user was writing.
+      const choice = await bridge.confirmChoice({
+        title: t('task.continueTitle'),
+        message: t('task.continueMessage'),
+        options: [
+          { id: 'cancel', label: t('confirm.cancel') },
+          { id: 'append', label: t('task.continueAppend') },
+          { id: 'overwrite', label: t('task.continueOverwrite'), primary: true },
+        ],
+      });
+      if (choice === 'cancel') return;
+      card.composerDraft = choice === 'append' ? card.composerDraft.replace(/\s*$/, '\n\n') + draft : draft;
+    } else {
+      card.composerDraft = draft;
+    }
     bridge.renderFoot(card);
     bridge.centerCard(card);
     bridge.flash(card);
-    toast('已生成续做草稿，检查内容后发送');
+    toast(t('task.continueDone').replace('{name}', card.title || t('untitled')));
   }
 
   return {
     snapshot,
+    sessionTitle: (id) => {
+      try {
+        return adapter.titleOf(id) || '';
+      } catch {
+        return '';
+      }
+    },
     listModels,
     listWorkspaces,
     createWorkspace: ({ path }) => adapter.createWorkspace({ path }),

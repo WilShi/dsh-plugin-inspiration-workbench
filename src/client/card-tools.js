@@ -290,7 +290,8 @@ export function createCardTools(deps) {
       closeRefPicker();
       return;
     }
-    const targets = state.cards.filter((card) => card !== source);
+    // File cards have no composer/note field: quoting into them always fails.
+    const targets = state.cards.filter((card) => card !== source && card.kind !== 'file');
     if (!targets.length) {
       toast(t('ref.none'));
       return;
@@ -329,21 +330,24 @@ export function createCardTools(deps) {
 
   /** Hover-only message actions: quote this message into another card. */
 
-  document.addEventListener('pointerdown', (event) => {
+  const onRefPointerDown = (event) => {
     if (!refPop) return;
     if (event.target?.closest?.('.iwb-ref')) return;
     closeRefPicker();
-  }, true);
-
-  document.addEventListener('pointerdown', (event) => {
+  };
+  const onOutlinePointerDown = (event) => {
     if (!outlinePop) return;
     if (event.target?.closest?.('.iwb-outline') || event.target?.closest?.('[data-act="outline"]')) return;
     closeOutline();
-  }, true);
+  };
+  document.addEventListener('pointerdown', onRefPointerDown, true);
+  document.addEventListener('pointerdown', onOutlinePointerDown, true);
 
   function dispose() {
     closeRefPicker();
     closeOutline();
+    document.removeEventListener('pointerdown', onRefPointerDown, true);
+    document.removeEventListener('pointerdown', onOutlinePointerDown, true);
   }
 
   return {

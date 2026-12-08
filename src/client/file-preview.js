@@ -25,10 +25,11 @@ export async function buildFilePreview(file) {
   if (kind === 'docx') return { kind, text: await extractDocxText(await (file.blob || file).arrayBuffer()) };
   if (kind === 'pptx') return { kind, text: await extractPptxText(await (file.blob || file).arrayBuffer()) };
   if (kind === 'html' || kind === 'text') {
-    const buffer = await (file.blob || file).slice(0, 1024 * 1024).text();
-    return { kind, text: buffer };
+    const blob = file.blob || file;
+    const buffer = await blob.slice(0, 1024 * 1024).text();
+    return { kind, text: buffer, truncated: blob.size > 1024 * 1024 };
   }
-  return { kind: 'other', text: '暂不支持此格式的直接预览，可下载后查看。' };
+  return { kind: 'other', text: '' };
 }
 
 export function openFilePreview(file, options = {}) {
@@ -52,8 +53,21 @@ export function openFilePreview(file, options = {}) {
     options.onClose?.();
   });
 
+  const tr = options.t || ((key) => key);
   void buildFilePreview(file).then((preview) => {
     body.textContent = '';
+    if (preview.truncated) {
+      const notice = document.createElement('div');
+      notice.className = 'iwb-file-truncated';
+      notice.textContent = tr('file.truncated');
+      body.appendChild(notice);
+    }
+    if (preview.kind === 'other') {
+      const note = document.createElement('div');
+      note.className = 'iwb-file-truncated';
+      note.textContent = tr('file.unsupported');
+      body.appendChild(note);
+    }
     if (preview.url) {
       url = preview.url;
       download.href = url;
@@ -84,15 +98,10 @@ export function openFilePreview(file, options = {}) {
     }
     const pre = document.createElement('pre');
     pre.className = 'iwb-file-preview-text';
-    pre.textContent = preview.text || '这个文件没有可显示的文本内容。';
+    pre.textContent = preview.text || tr('file.empty');
     body.appendChild(pre);
-    if (preview.kind !== 'other') {
-      download.href = URL.createObjectURL(file.blob || file);
-      url = download.href;
-    } else {
-      download.href = URL.createObjectURL(file.blob || file);
-      url = download.href;
-    }
+    download.href = URL.createObjectURL(file.blob || file);
+    url = download.href;
   }).catch((error) => {
     body.textContent = error?.message || '预览失败，请下载后查看。';
     download.href = URL.createObjectURL(file.blob || file);

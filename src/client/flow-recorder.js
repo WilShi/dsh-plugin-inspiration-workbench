@@ -2,6 +2,15 @@
 export function createFlowRecorder({ initialEvents, onChange, now = () => Date.now(), limit = 500 }) {
   let events = (Array.isArray(initialEvents) ? initialEvents : []).filter((event) => event && typeof event === 'object').slice(-limit);
   let sequence = events.length;
+  const latestCache = new Map();
+  const project = (list) => {
+    latestCache.clear();
+    for (const event of list) {
+      const previous = latestCache.get(event.edgeKey);
+      if (!previous || event.at >= previous.at) latestCache.set(event.edgeKey, event);
+    }
+  };
+  project(events);
 
   function notify() {
     onChange?.(events.slice());
@@ -27,6 +36,8 @@ export function createFlowRecorder({ initialEvents, onChange, now = () => Date.n
       fingerprint: String(input?.fingerprint || '').slice(0, 180),
     };
     events = [...events, event].slice(-limit);
+    const previous = latestCache.get(event.edgeKey);
+    if (!previous || event.at >= previous.at) latestCache.set(event.edgeKey, event);
     notify();
     return event;
   }
@@ -35,12 +46,7 @@ export function createFlowRecorder({ initialEvents, onChange, now = () => Date.n
     record,
     events: () => events.slice(),
     latestByEdge() {
-      const latest = new Map();
-      for (const event of events) {
-        const previous = latest.get(event.edgeKey);
-        if (!previous || event.at >= previous.at) latest.set(event.edgeKey, event);
-      }
-      return latest;
+      return latestCache;
     },
     forCanvas(canvasId) {
       if (!canvasId) return [];
@@ -49,9 +55,11 @@ export function createFlowRecorder({ initialEvents, onChange, now = () => Date.n
     replace(next) {
       events = (Array.isArray(next) ? next : []).filter((event) => event && typeof event === 'object').slice(-limit);
       sequence = events.length;
+      project(events);
     },
     clear() {
       events = [];
+      latestCache.clear();
       notify();
     },
   };

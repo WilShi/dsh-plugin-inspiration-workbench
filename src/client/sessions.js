@@ -686,7 +686,14 @@ export function createSessionsAdapter(ctx) {
     const effortName = selection ? catalogEffort(selection) : '';
     // The chip mirrors the native composer label: model name, then the effort.
     const model = baseModel + (effortName ? ' · ' + effortName : '');
-    const folded = fold(window.entries);
+    // Fold cache: streaming reads reuse the projection until the window moves.
+    const entries = window.entries;
+    const foldKey = entries.length + ':' + (entries[0]?.seq ?? 0) + ':' + (entries[entries.length - 1]?.seq ?? 0);
+    let folded = binding.foldCache && binding.foldCache.key === foldKey ? binding.foldCache.value : null;
+    if (!folded) {
+      folded = fold(entries);
+      binding.foldCache = { key: foldKey, value: folded };
+    }
     let questions = [];
     try {
       const projected = binding.session.projections?.faceOf('userQuestions')?.getSnapshot();
@@ -985,6 +992,7 @@ export function createSessionsAdapter(ctx) {
     const workspaceId = options && typeof options === 'object' ? options.workspaceId : undefined;
     if (workspaceId) request.workspaceId = workspaceId;
     if (options?.agentPreset) request.agentPreset = options.agentPreset;
+    if (options?.title) request.title = options.title;
     try {
       return await sessions.create(request);
     } catch (error) {

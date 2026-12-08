@@ -6,7 +6,7 @@
  * can never re-create the composer or the textarea a user is typing into.
  */
 
-import { fetchRemoteLayout, pushRemoteLayout, subscribeRemoteLayout, fetchCanvases, pushCanvases } from './persistence';
+import { fetchRemoteLayout, pushRemoteDocument, subscribeRemoteLayout, fetchCanvases, pushCanvases } from './persistence';
 
 import { clamp, el } from './dom';
 import { icon } from './icons';
@@ -161,7 +161,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
   todoBar.hidden = true;
   const btnNote = el('button', 'iwb-btn', icon('note', 13) + '<span>' + t('note.add') + '</span>');
   btnNote.type = 'button';
-  const btnCollapse = el('button', 'iwb-btn', '<span>' + t('board.collapseAll') + '</span>');
+  const btnCollapse = el('button', 'iwb-btn', '<span>' + t('board.expandAll') + '</span>');
   btnCollapse.type = 'button';
   const btnSettings = el('button', 'iwb-btn', icon('sliders', 13) + '<span>' + t('settings') + '</span>');
   btnSettings.type = 'button';
@@ -169,16 +169,23 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
   actions.append(todoBar, btnNew, btnNote, btnFile, btnCanvas, btnBlank, btnArrange, btnBoard, btnFit, btnCollapse, btnSettings);
   const modeSwitch = el('div', 'iwb-mode-switch');
   modeSwitch.setAttribute('role', 'tablist');
-  modeSwitch.setAttribute('aria-label', '工作视图');
-  const btnCanvasMode = el('button', 'iwb-mode-tab active', '<span>画布</span>');
+  modeSwitch.setAttribute('aria-label', t('mode.switch'));
+  const btnCanvasMode = el('button', 'iwb-mode-tab active', '<span>' + t('mode.canvas') + '</span>');
   btnCanvasMode.type = 'button';
   btnCanvasMode.setAttribute('role', 'tab');
   btnCanvasMode.setAttribute('aria-selected', 'true');
-  const btnTaskMode = el('button', 'iwb-mode-tab', '<span>任务</span>');
+  const btnTaskMode = el('button', 'iwb-mode-tab', '<span>' + t('mode.task') + '</span>');
   btnTaskMode.type = 'button';
   btnTaskMode.setAttribute('role', 'tab');
   btnTaskMode.setAttribute('aria-selected', 'false');
   modeSwitch.append(btnCanvasMode, btnTaskMode);
+  modeSwitch.addEventListener('keydown', (event) => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    event.preventDefault();
+    const toTask = event.key === 'ArrowRight' ? state.mode !== 'task' : state.mode === 'task';
+    setMode(toTask ? 'task' : 'canvas');
+    (toTask ? btnTaskMode : btnCanvasMode).focus();
+  });
   toolbar.append(titles, modeSwitch, hint, actions);
 
   const fileInput = document.createElement('input');
@@ -187,8 +194,15 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
   fileInput.hidden = true;
   fileInput.accept = 'image/*,.pdf,.docx,.pptx,.txt,.md,.markdown,.json,.jsonl,.csv,.log,.html,.css,.js,.ts,.tsx,.jsx,.py,.java,.go,.rs,.sql,.sh,.yaml,.yml';
   fileInput.addEventListener('change', async () => {
-    for (const file of [...fileInput.files]) await addFileCard(file);
+    const files = [...fileInput.files];
     fileInput.value = '';
+    for (const file of files) {
+      try {
+        await addFileCard(file);
+      } catch (error) {
+        toast(t('file.addFailed').replace('{name}', file.name).replace('{error}', error?.message || ''));
+      }
+    }
   });
   document.body.appendChild(fileInput);
   btnFile.addEventListener('click', () => fileInput.click());
@@ -260,7 +274,23 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     applySizePreset,
     exportLayout,
     importLayout,
-    resetLayout: () => reset(),
+    resetLayout: async () => {
+      const choice = await confirmChoice({
+        title: t('settings.resetTitle'),
+        message: t('settings.resetMessage'),
+        options: [
+          { id: 'cancel', label: t('confirm.cancel') },
+          { id: 'reset', label: t('settings.reset'), danger: true },
+        ],
+      });
+      if (choice !== 'reset') return false;
+      const snapshot = snapshotBoard();
+      pushUndo(() => undoBoard(snapshot));
+      reset();
+      save();
+      toast(t('settings.resetDone'), t('undo.action'), undoLast);
+      return true;
+    },
     closeArrange: () => arrangeMenu.close(),
     closeWorkspace: () => workspaceMenu.close(),
     closeOverlays: () => {
@@ -319,12 +349,20 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
   }
 
   let anim = 0;
+  let animResolve = null;
   function animateTo(zoom, pan) {
     cancelAnimationFrame(anim);
+    // A cancelled animation must settle its promise or awaiting callers hang.
+    if (animResolve) {
+      const settle = animResolve;
+      animResolve = null;
+      settle();
+    }
     const from = { zoom: state.zoom, pan: { ...state.pan } };
     const t0 = performance.now();
     const ease = (x) => 1 - Math.pow(1 - x, 3);
     return new Promise((resolve) => {
+      animResolve = resolve;
       const tick = (now) => {
         const k = ease(clamp((now - t0) / 240, 0, 1));
         state.zoom = from.zoom + (zoom - from.zoom) * k;
@@ -332,7 +370,10 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
         state.pan.y = from.pan.y + (pan.y - from.pan.y) * k;
         applyView();
         if (k < 1) anim = requestAnimationFrame(tick);
-        else resolve();
+        else {
+          animResolve = null;
+          resolve();
+        }
       };
       anim = requestAnimationFrame(tick);
     });
@@ -350,6 +391,8 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
       maxX = Math.max(maxX, card.x + card.w);
       maxY = Math.max(maxY, card.y + card.h);
     }
+    // Kanban column heads sit above the cards; fit must keep them on screen.
+    if (state.board.active) minY = Math.min(minY, -60);
     return { minX, minY, maxX, maxY };
   }
 
@@ -359,7 +402,8 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     const pad = 48;
     const vw = canvas.clientWidth;
     const vh = canvas.clientHeight;
-    const zoom = clamp(Math.min((vw - pad * 2) / (box.maxX - box.minX), (vh - pad * 2) / (box.maxY - box.minY)), 0.3, 1.1);
+    // Fit may zoom below the interactive floor so tall boards still overview.
+    const zoom = clamp(Math.min((vw - pad * 2) / (box.maxX - box.minX), (vh - pad * 2) / (box.maxY - box.minY)), 0.05, 1.1);
     const pan = {
       x: (vw - (box.maxX - box.minX) * zoom) / 2 - box.minX * zoom,
       y: (vh - (box.maxY - box.minY) * zoom) / 2 - box.minY * zoom,
@@ -385,11 +429,50 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
 
   // ── toast ────────────────────────────────────────────────────────────
   let toastTimer = 0;
-  function toast(text) {
+  function toast(text, actionLabel, onAction) {
     toastNode.textContent = text;
-    toastNode.classList.add('show');
     clearTimeout(toastTimer);
+    if (actionLabel && onAction) {
+      const action = el('button', 'iwb-toast-action');
+      action.type = 'button';
+      action.textContent = actionLabel;
+      action.addEventListener('click', () => {
+        toastNode.classList.remove('show');
+        onAction();
+      });
+      toastNode.appendChild(action);
+      toastNode.classList.add('show');
+      toastTimer = setTimeout(() => toastNode.classList.remove('show'), 6000);
+      return;
+    }
+    toastNode.classList.add('show');
     toastTimer = setTimeout(() => toastNode.classList.remove('show'), 2400);
+  }
+
+  // ── undo (destructive board operations) ───────────────────────────────
+  const undoStack = [];
+  function pushUndo(undo) {
+    undoStack.push(undo);
+    if (undoStack.length > 10) undoStack.shift();
+  }
+  function undoLast() {
+    const undo = undoStack.pop();
+    if (!undo) {
+      toast(t('undo.empty'));
+      return;
+    }
+    undo();
+    saveSoon();
+    toast(t('undo.done'));
+  }
+  function snapshotBoard() {
+    return { layout: layoutPayload(), canvases: syncCanvases().slice(), activeCanvas: state.activeCanvas };
+  }
+  function undoBoard(snapshot) {
+    state.canvases = snapshot.canvases;
+    state.activeCanvas = snapshot.activeCanvas;
+    void applyLayout(snapshot.layout, { toast: false });
+    storeCanvases();
   }
 
   // ── stacks ───────────────────────────────────────────────────────────
@@ -455,6 +538,8 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
 
   function stackOnto(target, card) {
     if (!target || target === card) return;
+    touch(target);
+    touch(card);
     const stack = stackOf(target) || createStack(target);
     if (stackOf(card)) detachFromStack(card, true);
     if (stack.order.includes(card.id)) return;
@@ -467,6 +552,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
   }
 
   function detachFromStack(card, silent) {
+    touch(card);
     const stack = stackOf(card);
     if (!stack) return;
     stack.order = stack.order.filter((id) => id !== card.id);
@@ -509,6 +595,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     return (x * y) / (a.w * a.h);
   }
 
+  let lastDragAlt = false;
   function tryStack(card) {
     let best = null;
     let bestRatio = 0;
@@ -523,7 +610,8 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
         best = target;
       }
     }
-    if (best && bestRatio >= 0.42) stackOnto(best, card);
+    // Stacking is a deliberate gesture: deep overlap only, Alt exempts.
+    if (best && bestRatio >= 0.7 && !lastDragAlt) stackOnto(best, card);
   }
 
   // ── cards ────────────────────────────────────────────────────────────
@@ -583,12 +671,12 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     card.viewMode = card.viewMode || 'preview';
 
     const toggle = el('div', 'iwb-note-toggle');
-    const previewButton = el('button', 'iwb-note-toggle-button', '预览');
+    const previewButton = el('button', 'iwb-note-toggle-button', t('note.preview'));
     previewButton.type = 'button';
-    previewButton.title = '查看 Markdown 渲染效果';
-    const sourceButton = el('button', 'iwb-note-toggle-button', '源码');
+    previewButton.title = t('note.previewHint');
+    const sourceButton = el('button', 'iwb-note-toggle-button', t('note.source'));
     sourceButton.type = 'button';
-    sourceButton.title = '查看 Markdown 源码';
+    sourceButton.title = t('note.sourceHint');
     toggle.append(previewButton, sourceButton);
     body.appendChild(toggle);
 
@@ -624,8 +712,10 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     });
     area.addEventListener('input', () => {
       card.note = area.value;
+      touch(card);
       sync();
-      saveSoon();
+      // Typing in a note must not push the whole document on every keystroke.
+      saveSoon(1200);
     });
     sync();
   }
@@ -637,17 +727,21 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     const kind = fileKind({ name: card.title, type: card.type });
     if (kind === 'image') {
       const image = el('img', 'iwb-file-thumb');
-      image.alt = card.title || '图片文件';
+      image.alt = card.title || t('file.image');
       wrap.appendChild(image);
       fileStore.get(card.fileId).then((record) => {
-        if (record?.blob) image.src = URL.createObjectURL(record.blob);
+        if (record?.blob) {
+          if (card.objectUrl) URL.revokeObjectURL(card.objectUrl);
+          card.objectUrl = URL.createObjectURL(record.blob);
+          image.src = card.objectUrl;
+        }
       });
     } else {
       const iconNode = el('div', 'iwb-file-icon', fileKindIcon(kind));
       wrap.appendChild(iconNode);
     }
     const name = el('div', 'iwb-file-name');
-    name.textContent = card.title || '未命名文件';
+    name.textContent = card.title || t('file.unnamed');
     const meta = el('div', 'iwb-file-meta');
     meta.textContent = (card.type || kind.toUpperCase()) + ' · ' + formatBytes(card.size);
     const open = el('button', 'iwb-btn primary iwb-file-open', icon('eye', 13) + '<span>预览</span>');
@@ -670,7 +764,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
       toast('文件内容不可用，请重新添加');
       return;
     }
-    openFilePreview({ ...record, name: card.title, type: card.type, size: card.size });
+    openFilePreview({ ...record, name: card.title, type: card.type, size: card.size }, { t });
   }
 
   async function addFileCard(fileOrMeta) {
@@ -724,14 +818,21 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     return card;
   }
 
-  function addNote({ id, note, title, x, y, w, h, focus, viewMode }) {
+  function addNote({ id, note, title, x, y, w, h, focus, viewMode } = {}) {
     if (disposed) return null;
-    const slot = nextSlot();
+    const fresh = !id && !note;
+    // A brand-new note lands in the middle of the current view, ready to type.
+    const slot = fresh && typeof x !== 'number'
+      ? {
+          x: Math.round((canvas.clientWidth / 2 - state.pan.x) / state.zoom - DEFAULT_W / 2),
+          y: Math.round((canvas.clientHeight / 2 - state.pan.y) / state.zoom - DEFAULT_H / 2),
+        }
+      : nextSlot();
     const card = {
       id: id || 'n' + ++state.seq,
       kind: 'note',
       note: note || '',
-      viewMode: viewMode || 'preview',
+      viewMode: viewMode || (fresh ? 'source' : 'preview'),
       title: title || t('note.title'),
       x: typeof x === 'number' ? x : slot.x,
       y: typeof y === 'number' ? y : slot.y,
@@ -765,11 +866,14 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     updateCounts();
     updateEmptyState();
     saveSoon();
-    if (focus) centerCard(card);
+    if (fresh) {
+      ensureVisible(card);
+      node.querySelector('.iwb-note-input')?.focus();
+    } else if (focus) centerCard(card);
     return card;
   }
 
-  function addSession({ sessionId, title, workspace, x, y, w, h, focus, pipeline, composerDraft, autoTask }) {
+  function addSession({ sessionId, title, workspace, x, y, w, h, focus, pipeline, composerDraft, autoTask, id, pinned, pipedFingerprints, pipeDepth }) {
     if (disposed) return null;
     const existing = state.cards.find((card) => card.sessionId === sessionId);
     if (existing) {
@@ -780,7 +884,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     }
     const slot = nextSlot();
     const card = {
-      id: 'c' + ++state.seq,
+      id: id || 'c' + ++state.seq,
       sessionId,
       title: title || adapter.titleOf(sessionId) || t('untitled'),
       model: '',
@@ -791,13 +895,15 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
       stackId: null,
       kind: 'session',
       autoTask: Boolean(autoTask),
+      pinned: Boolean(pinned),
       running: false,
       startedAt: 0,
       composerDraft: composerDraft || '',
       toolOpen: new Map(),
       view: null,
       pipeline: pipeline || null,
-      pipeDepth: 0,
+      pipeDepth: Number(pipeDepth) || 0,
+      pipedFingerprints: pipedFingerprints || {},
       pipedFingerprint: '',
     };
 
@@ -810,6 +916,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     node.style.height = card.h + 'px';
     node.dataset.sessionId = sessionId;
     card.el = node;
+    if (card.pinned) node.classList.add('iwb-pinned');
     world.appendChild(node);
     for (const side of ['top', 'right', 'bottom', 'left']) {
       const port = el('span', 'iwb-port');
@@ -824,6 +931,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
 
     bindCard(card);
     bindPort(card);
+    renderPipeBadge(card);
     for (const [boardKey, value] of expandedTurns) {
       if (!boardKey.startsWith(sessionId + ':')) continue;
       card.toolOpen.set('turn:' + boardKey.slice(sessionId.length + 1), value);
@@ -930,6 +1038,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     for (const kind of order) {
       const card = state.cards.find((entry) => (kind === 'approval' ? entry.pendingApproval : entry.view?.questions?.length));
       if (card) {
+        focusCard(card, { announce: true });
         centerCard(card);
         flash(card);
         return;
@@ -937,6 +1046,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     }
     const queued = state.cards.find((card) => card.queued);
     if (queued) {
+      focusCard(queued, { announce: true });
       centerCard(queued);
       flash(queued);
     }
@@ -987,7 +1097,8 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     state.focusedId = card.id;
     card.el.focus({ preventScroll: true });
     if (options?.reveal !== false) ensureVisible(card);
-    if (options?.announce !== false) toast(t('a11y.focused').replace('{name}', card.title || t('untitled')));
+    card.active = true;
+    if (options?.announce === true) toast(t('a11y.focused').replace('{name}', card.title || t('untitled')));
   }
 
   /** Nearest card in a direction, measured from the focused card's centre. */
@@ -1072,12 +1183,14 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     batchBar.appendChild(clear);
   }
 
-  function setSelected(card, value) {
+  function setSelected(card, value, silent) {
     if (value) state.selected.add(card.id);
     else state.selected.delete(card.id);
     card.el?.classList.toggle('iwb-selected', value);
-    card.el?.setAttribute('aria-selected', value ? 'true' : 'false');
-    renderBatchBar();
+    // aria-selected is not valid on listitem; selection is visual + data attr.
+    if (value) card.el?.setAttribute('data-selected', 'true');
+    else card.el?.removeAttribute('data-selected');
+    if (!silent) renderBatchBar();
   }
 
   function toggleSelect(card) {
@@ -1088,13 +1201,14 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     for (const card of state.cards) {
       state.selected.delete(card.id);
       card.el?.classList.remove('iwb-selected');
-      card.el?.removeAttribute('aria-selected');
+      card.el?.removeAttribute('data-selected');
     }
     renderBatchBar();
   }
 
   function selectAll() {
-    for (const card of state.cards) setSelected(card, true);
+    for (const card of state.cards) setSelected(card, true, true);
+    renderBatchBar();
   }
 
   function stackSelected() {
@@ -1144,12 +1258,31 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     toast(t('batch.distributed'));
   }
 
-  function closeSelected() {
+  async function closeSelected() {
     const picked = selectedCards();
     if (!picked.length) return;
-    for (const card of picked) removeCard(card);
+    if (picked.some((card) => card.kind === 'note' || card.kind === 'file')) {
+      const choice = await confirmChoice({
+        title: t('batch.closeTitle'),
+        message: t('batch.closeMessage'),
+        options: [
+          { id: 'cancel', label: t('confirm.cancel') },
+          { id: 'close', label: t('batch.close'), danger: true },
+        ],
+      });
+      if (choice !== 'close') return;
+    }
+    const snapshots = picked.map((card) => ({ ...card }));
+    pushUndo(() => {
+      for (const snapshot of snapshots) {
+        if (snapshot.kind === 'note') addNote(snapshot);
+        else if (snapshot.kind === 'file') void addFileCard({ ...snapshot, focus: false });
+        else if (snapshot.sessionId) addSession(snapshot);
+      }
+    });
+    for (const card of picked) await removeCard(card);
     clearSelection();
-    toast(t('batch.closed').replace('{n}', String(picked.length)));
+    toast(t('batch.closed').replace('{n}', String(picked.length)), t('undo.action'), undoLast);
   }
 
   // ── named canvases ───────────────────────────────────────────────────
@@ -1171,11 +1304,6 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     return true;
   }
 
-  function scheduleActiveCanvasSave() {
-    if (switchingCanvas || !state.activeCanvas) return;
-    clearTimeout(canvasSaveTimer);
-    canvasSaveTimer = setTimeout(syncActiveCanvas, 450);
-  }
 
   function closeCanvasMenu() {
     canvasPop?.remove();
@@ -1200,14 +1328,15 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
   }
 
   function storeCanvases() {
-    const payload = { canvases: state.canvases, activeCanvas: state.activeCanvas };
+    const payload = { canvases: state.canvases, activeCanvas: state.activeCanvas, tombstones: state.canvasTombstones || [] };
     try {
       window.localStorage.setItem(CANVAS_KEY, JSON.stringify(payload));
     } catch {
       /* private mode: the Host copy still holds it */
     }
-    void pushCanvases(payload.canvases, payload.activeCanvas);
     renderCanvasButton();
+    if (hostLegacy) void pushCanvases(payload.canvases, payload.activeCanvas);
+    saveSoon();
   }
 
   function renderCanvasButton() {
@@ -1216,6 +1345,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     // the active canvas name for orientation.
     btnCanvas.querySelector('span').textContent = active ? t('canvas') + ' · ' + active.name : t('canvas');
     btnCanvas.title = active ? t('canvas.active').replace('{name}', active.name) : t('canvas.title');
+    btnCanvas.setAttribute('aria-label', active ? t('canvas.switchTo').replace('{name}', active.name) : t('canvas.title'));
     btnCanvas.classList.toggle('iwb-btn-active', Boolean(active));
     if (state.mode === 'task') taskView?.refresh();
   }
@@ -1229,23 +1359,36 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
 
   /** Merge Host and localStorage copies, preferring whichever knows the layout. */
   function mergeCanvases(remoteList, localList) {
+    const dead = new Set((state.canvasTombstones || []).map((entry) => entry.id));
     const byId = new Map();
-    for (const canvas of usableCanvases(localList)) byId.set(canvas.id, canvas);
+    for (const canvas of usableCanvases(localList)) {
+      if (!dead.has(canvas.id)) byId.set(canvas.id, canvas);
+    }
     for (const canvas of usableCanvases(remoteList)) {
+      if (dead.has(canvas.id)) continue;
       const existing = byId.get(canvas.id);
       if (!existing || (canvas.savedAt || 0) >= (existing.savedAt || 0)) byId.set(canvas.id, canvas);
     }
     return [...byId.values()].sort((left, right) => (left.savedAt || 0) - (right.savedAt || 0));
   }
 
-  async function loadCanvases() {
+  async function loadCanvases(options) {
     const remote = await fetchCanvases();
+    if (remote) hostLegacy = Boolean(remote.legacy);
     const local = loadLocalCanvases();
     const remoteCanvases = remote?.canvases || [];
     const localCanvases = local?.canvases || [];
+    const seen = new Set();
+    state.canvasTombstones = [
+      ...(state.canvasTombstones || []),
+      ...(remote?.tombstones || []),
+      ...(local?.tombstones || []),
+    ].filter((entry) => entry && entry.id && !seen.has(entry.id) && seen.add(entry.id)).slice(-50);
     const merged = mergeCanvases(remoteCanvases, localCanvases);
     state.canvases = merged;
-    state.activeCanvas = remote?.activeCanvas || local?.activeCanvas || null;
+    state.activeCanvas = options?.keepActive && state.activeCanvas
+      ? state.activeCanvas
+      : (remote?.activeCanvas || local?.activeCanvas || null);
     if (!merged.some((canvas) => canvas.id === state.activeCanvas)) state.activeCanvas = null;
     if (!state.cards.length && state.activeCanvas) {
       const active = merged.find((canvas) => canvas.id === state.activeCanvas);
@@ -1261,28 +1404,46 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     renderCanvasButton();
   }
 
-  function canvasStamp() {
-    return new Date().toLocaleString(undefined, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  function canvasStamp(at = Date.now()) {
+    return new Date(at).toLocaleString(undefined, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   }
 
-  /** Save the current board as a brand new named canvas. */
-  function saveCanvasAs(name) {
+  /** Save the current board as a named canvas; same names ask before overwriting. */
+  async function saveCanvasAs(name) {
     const trimmed = String(name || '').trim();
     if (!trimmed) {
       toast(t('canvas.nameRequired'));
       return false;
     }
-    state.canvases = syncCanvases().filter((canvas) => canvas.name !== trimmed);
+    let finalName = trimmed;
+    if (syncCanvases().some((canvas) => canvas.name === trimmed)) {
+      const choice = await confirmChoice({
+        title: t('canvas.sameNameTitle'),
+        message: t('canvas.sameNameMessage').replace('{name}', trimmed),
+        options: [
+          { id: 'cancel', label: t('confirm.cancel') },
+          { id: 'overwrite', label: t('canvas.overwrite').replace('{name}', trimmed), danger: true },
+          { id: 'rename', label: t('canvas.renameSave'), primary: true },
+        ],
+      });
+      if (choice !== 'overwrite' && choice !== 'rename') return false;
+      if (choice === 'rename') {
+        let suffix = 2;
+        while (syncCanvases().some((canvas) => canvas.name === trimmed + ' (' + suffix + ')')) suffix += 1;
+        finalName = trimmed + ' (' + suffix + ')';
+      }
+    }
+    state.canvases = syncCanvases().filter((canvas) => canvas.name !== finalName);
     const canvas = {
       id: 'cv' + Date.now().toString(36),
-      name: trimmed,
+      name: finalName,
       savedAt: Date.now(),
       layout: layoutPayload(),
     };
     state.canvases = [...state.canvases, canvas];
     state.activeCanvas = canvas.id;
     storeCanvases();
-    toast(t('canvas.saved').replace('{name}', trimmed));
+    toast(t('canvas.saved').replace('{name}', finalName));
     return true;
   }
 
@@ -1297,19 +1458,24 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     return true;
   }
 
-  function switchCanvas(id) {
+  async function switchCanvas(id) {
     const target = syncCanvases().find((canvas) => canvas.id === id);
     if (!target || switchingCanvas) return;
     if (state.activeCanvas && state.activeCanvas !== id) syncActiveCanvas();
     switchingCanvas = true;
+    const previousActive = state.activeCanvas;
     state.activeCanvas = id;
     storeCanvases();
     closeCanvasMenu();
     try {
-      applyLayout(target.layout, { toast: t('canvas.switched').replace('{name}', target.name) });
+      // applyLayout is async (file cards await IndexedDB): await it before saving
+      // so a broken or half-rebuilt board never reaches the Host.
+      await applyLayout(target.layout, { toast: t('canvas.switched').replace('{name}', target.name) });
       save();
       void fitView();
     } catch {
+      state.activeCanvas = previousActive;
+      renderCanvasButton();
       toast(t('canvas.broken'));
     } finally {
       switchingCanvas = false;
@@ -1327,10 +1493,45 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
       applyView();
       storeCanvases();
       save();
-      toast('已新建空白画布，原画布仍保留在画布列表中');
+      toast(t('canvas.blankCreated'));
     } finally {
       switchingCanvas = false;
     }
+  }
+
+  /** Generic modal choice dialog; resolves the picked option id, or 'cancel'. */
+  function confirmChoice({ title, message, options }) {
+    return new Promise((resolve) => {
+      const dialog = document.createElement('dialog');
+      dialog.className = 'iwb-confirm-dialog';
+      const form = el('form', 'iwb-confirm-form');
+      form.method = 'dialog';
+      const heading = el('h2');
+      heading.textContent = title;
+      const body = el('p');
+      body.textContent = message;
+      const actions = el('div', 'iwb-confirm-actions');
+      const finish = (id) => {
+        dialog.remove();
+        resolve(id);
+      };
+      for (const option of options) {
+        const button = el('button', option.primary ? 'primary' : option.danger ? 'iwb-danger' : '');
+        button.type = 'button';
+        button.textContent = option.label;
+        button.addEventListener('click', () => finish(option.id));
+        actions.appendChild(button);
+      }
+      form.append(heading, body, actions);
+      dialog.appendChild(form);
+      document.body.appendChild(dialog);
+      dialog.addEventListener('cancel', (event) => {
+        event.preventDefault();
+        finish('cancel');
+      });
+      dialog.showModal();
+      (actions.querySelector('.primary') || actions.lastElementChild)?.focus();
+    });
   }
 
   function confirmUnsavedCanvas() {
@@ -1340,16 +1541,23 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
       dialog.setAttribute('aria-labelledby', 'iwb-unsaved-title');
       dialog.innerHTML = `
         <form method="dialog" class="iwb-confirm-form">
-          <h2 id="iwb-unsaved-title">保存当前画布？</h2>
-          <p>当前画布还没有命名。继续后会清空当前视图，但不会停止或删除任何 DSH 会话。</p>
-          <label>画布名称<input name="canvasName" maxlength="60" value="未命名画布" autocomplete="off"></label>
+          <h2 id="iwb-unsaved-title"></h2>
+          <p></p>
+          <label><span></span><input name="canvasName" maxlength="60" autocomplete="off"></label>
           <div class="iwb-confirm-actions">
-            <button type="button" data-choice="cancel">取消</button>
-            <button type="button" data-choice="discard">不保存，继续</button>
-            <button type="button" class="primary" data-choice="save">保存并继续</button>
+            <button type="button" data-choice="cancel"></button>
+            <button type="button" data-choice="discard"></button>
+            <button type="button" class="primary" data-choice="save"></button>
           </div>
         </form>`;
       document.body.appendChild(dialog);
+      dialog.querySelector('h2').textContent = t('canvas.unsavedTitle');
+      dialog.querySelector('p').textContent = t('canvas.unsavedBody');
+      dialog.querySelector('label span').textContent = t('canvas.unsavedName');
+      dialog.querySelector('input').value = t('canvas.unsavedDefault');
+      dialog.querySelector('[data-choice="cancel"]').textContent = t('confirm.cancel');
+      dialog.querySelector('[data-choice="discard"]').textContent = t('canvas.unsavedDiscard');
+      dialog.querySelector('[data-choice="save"]').textContent = t('canvas.unsavedSave');
       const finish = (choice) => {
         const name = dialog.querySelector('input').value.trim();
         if (choice === 'save' && !name) {
@@ -1380,7 +1588,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     }
     const result = await confirmUnsavedCanvas();
     if (result.choice === 'cancel') return false;
-    if (result.choice === 'save' && !saveCanvasAs(result.name)) return false;
+    if (result.choice === 'save' && !(await saveCanvasAs(result.name))) return false;
     createBlankCanvas();
     return true;
   }
@@ -1389,18 +1597,35 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     if (!state.activeCanvas && state.cards.length) {
       const result = await confirmUnsavedCanvas();
       if (result.choice === 'cancel') return false;
-      if (result.choice === 'save' && !saveCanvasAs(result.name)) return false;
+      if (result.choice === 'save' && !(await saveCanvasAs(result.name))) return false;
     }
-    switchCanvas(id);
+    await switchCanvas(id);
     return true;
   }
 
-  function deleteCanvas(id) {
+  async function deleteCanvas(id) {
     const target = syncCanvases().find((canvas) => canvas.id === id);
+    if (!target) return;
+    const choice = await confirmChoice({
+      title: t('canvas.deleteTitle'),
+      message: t('canvas.deleteMessage').replace('{name}', target.name),
+      options: [
+        { id: 'cancel', label: t('confirm.cancel') },
+        { id: 'delete', label: t('canvas.delete'), danger: true },
+      ],
+    });
+    if (choice !== 'delete') return;
+    // Tombstone so a union merge in another window cannot resurrect the canvas.
+    state.canvasTombstones = [...(state.canvasTombstones || []), { id, at: Date.now() }].slice(-50);
     state.canvases = syncCanvases().filter((canvas) => canvas.id !== id);
     if (state.activeCanvas === id) state.activeCanvas = null;
     storeCanvases();
-    if (target) toast(t('canvas.deleted').replace('{name}', target.name));
+    pushUndo(() => {
+      state.canvasTombstones = (state.canvasTombstones || []).filter((entry) => entry.id !== id);
+      state.canvases = [...syncCanvases(), target];
+      storeCanvases();
+    });
+    toast(t('canvas.deleted').replace('{name}', target.name), t('undo.action'), undoLast);
   }
 
   function openCanvasMenu() {
@@ -1431,15 +1656,22 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     saveBtn.textContent = t('canvas.save');
     saveBtn.addEventListener('click', (event) => {
       event.stopPropagation();
-      if (saveCanvasAs(input.value)) {
-        closeCanvasMenu();
-      }
+      void saveCanvasAs(input.value).then((ok) => {
+        if (ok) closeCanvasMenu();
+      });
     });
     input.addEventListener('keydown', (event) => {
       event.stopPropagation();
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeCanvasMenu();
+        return;
+      }
       if (event.key === 'Enter') {
         event.preventDefault();
-        if (saveCanvasAs(input.value)) closeCanvasMenu();
+        void saveCanvasAs(input.value).then((ok) => {
+          if (ok) closeCanvasMenu();
+        });
       }
     });
     form.append(input, saveBtn);
@@ -1483,12 +1715,11 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
       const remove = el('button', 'iwb-canvas-remove');
       remove.type = 'button';
       remove.title = t('canvas.delete');
-      remove.setAttribute('aria-label', t('canvas.delete'));
+      remove.setAttribute('aria-label', t('canvas.deleteNamed').replace('{name}', canvas.name));
       remove.textContent = '×';
       remove.addEventListener('click', (event) => {
         event.stopPropagation();
-        deleteCanvas(canvas.id);
-        closeCanvasMenu();
+        void deleteCanvas(canvas.id).then(() => closeCanvasMenu());
       });
       row.append(pick, remove);
       list.appendChild(row);
@@ -1724,6 +1955,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
 
   function setPipeTargets(card, targets) {
     card.pipeline = targets.length ? { targets } : null;
+    touch(card);
   }
 
   function cardOfPipeTarget(target) {
@@ -1758,12 +1990,20 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     const kind = targetCard.kind === 'note' ? 'note' : 'session';
     const id = kind === 'note' ? targetCard.id : targetCard.sessionId;
     if (!id || targetCard === card) return false;
+    const previous = pipeTargets(card).find((target) => target.kind === kind && target.id === id);
     const targets = pipeTargets(card).filter((target) => !(target.kind === kind && target.id === id));
     const expanded = targets.length !== pipeTargets(card).length;
-    const target = { kind, id, mode: 'send', from: fromSide || 'right' };
+    // Re-dragging an existing edge must not silently reset draft mode to send.
+    const target = {
+      kind,
+      id,
+      mode: previous?.mode || 'send',
+      ...(previous?.write ? { write: previous.write } : {}),
+      from: fromSide || previous?.from || 'right',
+    };
     targets.push(target);
     setPipeTargets(card, targets);
-    if (!expanded) recordFlow(card, target, 'waiting', { message: '连线已创建，等待上游完成' });
+    if (!expanded) recordFlow(card, target, 'waiting', { message: t('flow.waiting') });
     return !expanded;
   }
 
@@ -1812,41 +2052,67 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
   }
 
   /** Draw one curve per pipeline target, plus a fat invisible hit area each. */
+  const linkNodes = new Map();
   function renderPipelines() {
-    while (linkLayer.firstChild) linkLayer.removeChild(linkLayer.firstChild);
+    // One projection per frame, and reuse path nodes so drags only set `d`.
+    const latestByEdge = flow.latestByEdge();
+    const seen = new Set();
     for (const card of state.cards) {
       for (const target of pipeTargets(card)) {
         const targetCard = cardOfPipeTarget(target);
         if (!targetCard || targetCard === card) continue;
+        const edgeKey = card.sessionId + '=>' + (target.kind === 'note' ? 'note' : 'session') + ':' + target.id;
+        seen.add(edgeKey);
         const fromSide = target.from || 'right';
         const fromPoint = edgeAnchor(card, fromSide);
         const toSide = sideFacing(fromPoint, targetCard);
-        const d = linkPath(fromPoint, edgeAnchor(targetCard, toSide), fromSide, toSide);
-        const hit = document.createElementNS(SVG_NS, 'path');
-        hit.setAttribute('d', d);
-        hit.setAttribute('class', 'iwb-link-hit');
-        hit.addEventListener('pointerdown', (event) => {
-          event.stopPropagation();
-          openPipeMenu(card, target, event.currentTarget);
-        });
-        const path = document.createElementNS(SVG_NS, 'path');
-        path.setAttribute('d', d);
-        const edgeKey = card.sessionId + '=>' + (target.kind === 'note' ? 'note' : 'session') + ':' + target.id;
-        const latest = flow.latestByEdge().get(edgeKey);
+        const toPoint = edgeAnchor(targetCard, toSide);
+        const d = linkPath(fromPoint, toPoint, fromSide, toSide);
+        const latest = latestByEdge.get(edgeKey);
         const flowStatus = latest?.status || 'waiting';
-        path.setAttribute('class', 'iwb-link iwb-link-' + flowStatus + (card.running ? ' iwb-link-active' : ''));
-        path.setAttribute('data-flow-status', flowStatus);
-        path.setAttribute('data-edge-key', edgeKey);
-        if (latest?.message) {
-          const title = document.createElementNS(SVG_NS, 'title');
-          title.textContent = latest.message + (latest.at ? ' · ' + new Date(latest.at).toLocaleString() : '');
-          path.appendChild(title);
+        let entry = linkNodes.get(edgeKey);
+        if (!entry) {
+          const hit = document.createElementNS(SVG_NS, 'path');
+          hit.setAttribute('class', 'iwb-link-hit');
+          hit.addEventListener('pointerdown', (event) => {
+            event.stopPropagation();
+            const current = linkNodes.get(edgeKey);
+            if (current) openPipeMenu(current.card, current.target, event.currentTarget, { x: event.clientX, y: event.clientY });
+          });
+          const path = document.createElementNS(SVG_NS, 'path');
+          const arrow = document.createElementNS(SVG_NS, 'path');
+          arrow.setAttribute('class', 'iwb-link-arrow');
+          linkLayer.append(hit, path, arrow);
+          entry = { hit, path, arrow, card, target };
+          linkNodes.set(edgeKey, entry);
         }
-        if (target.mode === 'draft') path.setAttribute('stroke-dasharray', '4 4');
-        const arrow = document.createElementNS(SVG_NS, 'path');
-        arrow.setAttribute('d', arrowPath(edgeAnchor(targetCard, toSide), toSide));
-        arrow.setAttribute('class', 'iwb-link-arrow');
-        linkLayer.append(hit, path, arrow);
+        entry.card = card;
+        entry.target = target;
+        entry.hit.setAttribute('d', d);
+        entry.path.setAttribute('d', d);
+        entry.path.setAttribute('class', 'iwb-link iwb-link-' + flowStatus + (card.running ? ' iwb-link-active' : ''));
+        entry.path.setAttribute('data-flow-status', flowStatus);
+        entry.path.setAttribute('data-edge-key', edgeKey);
+        const titleText = latest?.message ? latest.message + (latest.at ? ' · ' + new Date(latest.at).toLocaleString() : '') : '';
+        let title = entry.path.querySelector('title');
+        if (titleText) {
+          if (!title) {
+            title = document.createElementNS(SVG_NS, 'title');
+            entry.path.appendChild(title);
+          }
+          title.textContent = titleText;
+        } else if (title) title.remove();
+        if (target.mode === 'draft') entry.path.setAttribute('stroke-dasharray', '4 4');
+        else entry.path.removeAttribute('stroke-dasharray');
+        entry.arrow.setAttribute('d', arrowPath(toPoint, toSide));
+      }
+    }
+    for (const [key, entry] of [...linkNodes]) {
+      if (!seen.has(key)) {
+        entry.hit.remove();
+        entry.path.remove();
+        entry.arrow.remove();
+        linkNodes.delete(key);
       }
     }
   }
@@ -1981,8 +2247,8 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     const rows = [
       { act: 'pin', label: card.pinned ? t('card.unpin') : t('card.pin'), icon: 'pin' },
       { act: 'copy', label: t('card.copy'), icon: 'copy' },
-      { act: 'open', label: t('openNative'), icon: 'open' },
     ];
+    if (card.kind !== 'note' && card.kind !== 'file') rows.push({ act: 'open', label: t('openNative'), icon: 'open' });
     if (card.stackId) rows.push({ act: 'detach', label: t('detach'), icon: 'layers' });
     for (const row of rows) {
       const button = el('button', 'iwb-model-row');
@@ -2041,6 +2307,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     card.pipedFingerprints = card.pipedFingerprints || {};
     const depth = (card.pipeDepth || 0) + 1;
     if (depth > 16) {
+      card.deliveringFingerprint = null;
       toast(t('pipe.tooLong'));
       return;
     }
@@ -2073,7 +2340,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
         area.dispatchEvent(new Event('input', { bubbles: true }));
         targetCard.pipeDepth = depth;
         card.pipedFingerprints[key] = fingerprint;
-        recordFlow(card, target, 'delivered', { fingerprint, message: '结果已写入便签' });
+        recordFlow(card, target, 'delivered', { fingerprint, message: t('flow.noted') });
         ensureVisible(targetCard);
         toast(t(replace ? 'pipe.notedReplaced' : 'pipe.noted').replace('{name}', targetCard.title || t('untitled')));
         continue;
@@ -2087,22 +2354,22 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
         ensureVisible(targetCard);
         targetCard.pipeDepth = depth;
         card.pipedFingerprints[key] = fingerprint;
-        recordFlow(card, target, 'drafted', { fingerprint, message: '已生成草稿，等待用户发送' });
+        recordFlow(card, target, 'drafted', { fingerprint, message: t('flow.drafted') });
         toast(t('pipe.drafted').replace('{name}', pipeTargetLabel(target)));
         continue;
       }
 
       try {
-        recordFlow(card, target, 'delivering', { fingerprint, message: '正在投递到目标会话' });
+        recordFlow(card, target, 'delivering', { fingerprint, message: t('flow.delivering') });
         if (adapter.waitForReady) await adapter.waitForReady(target.id, { timeoutMs: 15000 });
         await adapter.prompt(target.id, text, 'queue');
         card.pipedFingerprints[key] = fingerprint;
         if (targetCard) targetCard.pipeDepth = depth;
-        recordFlow(card, target, 'delivered', { fingerprint, message: '已发送到目标会话' });
+        recordFlow(card, target, 'delivered', { fingerprint, message: t('flow.sent') });
         toast(t('pipe.sent').replace('{name}', pipeTargetLabel(target)));
       } catch (error) {
         hadFailure = true;
-        recordFlow(card, target, 'failed', { fingerprint, message: error?.message || '投递失败' });
+        recordFlow(card, target, 'failed', { fingerprint, message: error?.message || t('flow.failed') });
         toast(t('pipe.failed').replace('{error}', error?.message || ''));
       }
     }
@@ -2111,6 +2378,12 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
       if (hadFailure) {
         card.catchUpFingerprint = null;
         card.retryAfter = Date.now() + 5000;
+        // Drive the retry even if the upstream never emits another event.
+        setTimeout(() => {
+          if (disposed || card.running) return;
+          card.retryAfter = 0;
+          void deliverPipeline(card);
+        }, 5200);
       } else {
         card.retryAfter = 0;
       }
@@ -2118,7 +2391,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
   }
 
   /** Click a pipeline curve: switch that edge's mode or remove it. */
-  function openPipeMenu(card, target, anchor) {
+  function openPipeMenu(card, target, anchor, point) {
     if (pipePop) {
       closePipeMenu();
       return;
@@ -2210,13 +2483,16 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     pop.appendChild(remove);
 
     const rect = anchor.getBoundingClientRect();
-    pop.style.left = Math.round(Math.max(8, Math.min(rect.left + rect.width / 2 - 110, window.innerWidth - 240))) + 'px';
-    pop.style.top = Math.round(rect.top + rect.height + 8) + 'px';
+    // Anchor at the click point on the curve, not the whole path's bbox.
+    const anchorX = point ? point.x : rect.left + rect.width / 2;
+    const anchorY = point ? point.y : rect.top + rect.height;
+    pop.style.left = Math.round(Math.max(8, Math.min(anchorX - 110, window.innerWidth - 240))) + 'px';
+    pop.style.top = Math.round(anchorY + 8) + 'px';
     document.body.appendChild(pop);
     pipePop = pop;
     const measured = pop.getBoundingClientRect();
     if (measured.bottom > window.innerHeight - 8) {
-      pop.style.top = Math.max(8, Math.round(rect.top - measured.height - 8)) + 'px';
+      pop.style.top = Math.max(8, Math.round(anchorY - measured.height - 8)) + 'px';
     }
   }
 
@@ -2227,7 +2503,25 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
   }
 
   /** Serialize the visible transcript into a shareable markdown snippet. */
-  function removeCard(card) {
+  async function removeCard(card) {
+    if (card.kind === 'file') {
+      const choice = await confirmChoice({
+        title: t('file.deleteTitle'),
+        message: t('file.deleteMessage').replace('{name}', card.title || t('untitled')),
+        options: [
+          { id: 'cancel', label: t('confirm.cancel') },
+          { id: 'delete', label: t('confirm.ok'), danger: true },
+        ],
+      });
+      if (choice !== 'delete') return;
+    }
+    if (card.kind === 'note') {
+      const snapshot = { ...card };
+      pushUndo(() => {
+        addNote(snapshot);
+      });
+      toast(t('note.deleted'), t('undo.action'), undoLast);
+    }
     if (card.stackId) detachFromStack(card, true);
     try {
       card.detach?.();
@@ -2262,6 +2556,15 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
       else canvas.focus();
     }
     dirty.delete(card);
+    if (card.sessionId) {
+      for (const key of [...expandedTurns.keys()]) {
+        if (key.startsWith(card.sessionId + ':')) expandedTurns.delete(key);
+      }
+    }
+    if (card.objectUrl) {
+      URL.revokeObjectURL(card.objectUrl);
+      card.objectUrl = null;
+    }
     const pendingApprovals = approvals?.list?.(card.sessionId) || [];
     for (const pending of pendingApprovals) {
       approvals.settle(pending.id, approvals.OUTCOME_CANCELLED);
@@ -2529,15 +2832,27 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     const previousHeight = body.scrollHeight;
     const previousFirst = body.firstElementChild?.textContent?.slice(0, 48) || '';
     const nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 80;
-    body.textContent = '';
+    const searchBarEarly = card.el.querySelector('.iwb-search');
+    const searchTermEarly = searchBarEarly && !searchBarEarly.hidden ? searchBarEarly.querySelector('input')?.value.trim() : '';
+    if (searchTermEarly) {
+      // Highlighting wraps text nodes: rebuild everything while a search is live.
+      body.textContent = '';
+      card.itemNodes = new Map();
+    } else {
+      for (const node of [...body.children]) {
+        if (node.dataset?.iwbLive) node.remove();
+      }
+    }
 
     if (view.truncated) {
       const cut = el('div', 'iwb-truncated');
+      cut.dataset.iwbLive = '1';
       cut.textContent = t('transcript.truncated').replace('{n}', '400');
       body.appendChild(cut);
     }
     if (view.hasMore) {
       const more = el('button', 'iwb-btn', t('loadOlder'));
+      more.dataset.iwbLive = '1';
       more.type = 'button';
       more.style.alignSelf = 'center';
       more.style.height = '24px';
@@ -2552,6 +2867,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     const pending = (view.questions?.length || 0) + (view.approvals?.length || 0);
     if (!view.items.length && !pending) {
       const hintNode = el('div', 'iwb-empty-sub');
+      hintNode.dataset.iwbLive = '1';
       hintNode.textContent = view.ready ? t('empty.card') : t('empty.loading');
       hintNode.style.alignSelf = 'center';
       hintNode.style.marginTop = '12px';
@@ -2559,14 +2875,37 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
       return;
     }
 
+    // Keyed reuse: a streaming batch only rebuilds rows whose content changed.
+    const previousNodes = searchTermEarly ? new Map() : card.itemNodes || new Map();
+    const nextNodes = new Map();
     for (const item of view.items) {
-      const node = itemNode(card, item);
-      if (node) body.appendChild(node);
+      const openState = item.k === 'turnProcess' ? (card.toolOpen.get('turn:' + item.turn) ? 1 : 0) + ':' + card.toolOpen.size : '';
+      const key = item.k + ':' + (item.turn ?? '') + ':' + (item.id ?? item.seq ?? item.toolId ?? '') + ':' + ((item.text || '').length) + ':' + ((item.steps || []).length) + ':' + openState + ':' + (card.signatureBust || 0);
+      const node = previousNodes.get(key) || itemNode(card, item);
+      if (node) {
+        nextNodes.set(key, node);
+        body.appendChild(node);
+      }
     }
-    for (const question of view.questions || []) body.appendChild(questionNode(card, question));
-    if (view.approvals?.length) body.appendChild(approvalNode(card, view.approvals));
+    card.itemNodes = nextNodes;
+    for (const [key, node] of previousNodes) {
+      if (!nextNodes.has(key) && node.parentNode === body) node.remove();
+    }
+    for (const question of view.questions || []) {
+      const node = questionNode(card, question);
+      node.dataset.iwbLive = '1';
+      body.appendChild(node);
+    }
+    if (view.approvals?.length) {
+      const node = approvalNode(card, view.approvals);
+      node.dataset.iwbLive = '1';
+      body.appendChild(node);
+    }
     const liveApproval = liveApprovalNode(card);
-    if (liveApproval) body.appendChild(liveApproval);
+    if (liveApproval) {
+      liveApproval.dataset.iwbLive = '1';
+      body.appendChild(liveApproval);
+    }
 
     // Follow the tail only when the reader is already there. When older history
     // was prepended the content shifted down, so compensate by the height delta
@@ -2670,6 +3009,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     };
     textarea.addEventListener('input', () => {
       card.composerDraft = textarea.value;
+      touch(card);
       sync();
     });
     textarea.addEventListener('keydown', (event) => {
@@ -2780,6 +3120,8 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
       const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
       const step = arrows[event.key];
       if (step) {
+        // Focus inside the transcript: arrows scroll it natively instead of jumping cards.
+        if (!event.shiftKey && event.target.classList && event.target.classList.contains('iwb-body')) return;
         event.preventDefault();
         if (event.shiftKey) nudgeCard(card, step[0], step[1]);
         else moveFocus(event.key.slice(5).toLowerCase());
@@ -2846,6 +3188,12 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
           break;
       }
     });
+    node.addEventListener('focusin', () => {
+      card.active = true;
+    });
+    node.addEventListener('focusout', (event) => {
+      if (!node.contains(event.relatedTarget)) card.active = false;
+    });
     node.addEventListener('pointerenter', () => {
       card.hovered = true;
       if (card.unread) {
@@ -2900,6 +3248,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     node.querySelector('[data-act="pin"]')?.addEventListener('click', (event) => {
       event.stopPropagation();
       card.pinned = !card.pinned;
+      touch(card);
       card.el.classList.toggle('iwb-pinned', card.pinned);
       saveSoon();
       toast(card.pinned ? t('card.pinned') : t('card.unpinned'));
@@ -2974,6 +3323,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
       head.setPointerCapture(event.pointerId);
 
       const move = (moveEvent) => {
+        lastDragAlt = moveEvent.altKey;
         const dx = (moveEvent.clientX - startX) / state.zoom;
         const dy = (moveEvent.clientY - startY) / state.zoom;
         if (Math.abs(dx) > 2 || Math.abs(dy) > 2) moved = true;
@@ -2999,7 +3349,10 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
         head.removeEventListener('pointerup', up);
         head.removeEventListener('pointercancel', up);
         if (moved && !card.stackId) tryStack(card);
-        if (moved) saveSoon();
+        if (moved) {
+          touch(card);
+          saveSoon();
+        }
       };
       head.addEventListener('pointermove', move);
       head.addEventListener('pointerup', up);
@@ -3008,6 +3361,19 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
 
     node.addEventListener('dblclick', (event) => {
       if (event.target.closest('button, input, textarea, a')) return;
+      if (card.kind === 'note') {
+        event.preventDefault();
+        event.stopPropagation();
+        if (card.viewMode !== 'source') {
+          card.viewMode = 'source';
+          noteBody(card);
+          saveSoon();
+        }
+        node.querySelector('.iwb-note-input')?.focus();
+        return;
+      }
+      // Double-click in the transcript keeps native word selection.
+      if (event.target.closest('.iwb-body, .iwb-foot')) return;
       event.preventDefault();
       event.stopPropagation();
       focusCard(card, { announce: false });
@@ -3035,10 +3401,14 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
         grip.releasePointerCapture?.(event.pointerId);
         grip.removeEventListener('pointermove', move);
         grip.removeEventListener('pointerup', up);
+        grip.removeEventListener('pointercancel', up);
+        touch(card);
+        schedulePipelines();
         saveSoon();
       };
       grip.addEventListener('pointermove', move);
       grip.addEventListener('pointerup', up);
+      grip.addEventListener('pointercancel', up);
     });
 
     const metaButton = node.querySelector('.iwb-meta');
@@ -3048,7 +3418,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
       if (metaButton.disabled) return;
       void modelMenu.open(card);
     });
-    node.querySelector('[data-act="close"]')?.addEventListener('click', () => removeCard(card));
+    node.querySelector('[data-act="close"]')?.addEventListener('click', () => void removeCard(card));
     node.querySelector('[data-act="detach"]').addEventListener('click', () => detachFromStack(card));
     node.querySelector('[data-act="open"]').addEventListener('click', () => onOpenSession?.(card.sessionId));
   }
@@ -3061,6 +3431,8 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
       return;
     }
     const running = state.cards.filter((c) => c.running).length;
+    // Badges depend on other cards existing; refresh once counts refresh.
+    for (const card of state.cards) renderPipeBadge(card);
     const parts = [t('count.cards').replace('{n}', String(state.cards.length))];
     if (running) parts.push(t('count.running').replace('{n}', String(running)));
     countsNode.textContent = parts.join(' · ');
@@ -3074,28 +3446,110 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
   // ── persistence ──────────────────────────────────────────────────────
   let saveTimer = 0;
   let suppressSave = false;
-  function saveSoon() {
-    localUpdatedAt = Date.now();
+  function saveSoon(delay = 220) {
+    // While the first Host sync is pending, a local timestamp would fence off
+    // the remote read and let a fresh empty board clobber the Host copy.
+    if (!hydratePending) localUpdatedAt = Date.now();
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(save, 220);
+    saveTimer = setTimeout(save, delay);
   }
 
   function save() {
     if (disposed || suppressSave) return;
     if (hydratePending) return;
+    const payload = layoutPayload();
+    localUpdatedAt = payload.updatedAt;
     try {
-      const payload = layoutPayload();
-      localUpdatedAt = payload.updatedAt;
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
-      scheduleActiveCanvasSave();
-      if (!applyingRemote) {
-        void pushRemoteLayout(payload, clientId).then((result) => {
-          if (result?.rev) remoteRev = result.rev;
-        });
-      }
     } catch {
-      /* private mode or quota: the board still works for this session */
+      /* private mode or quota: the Host push below must still run */
     }
+    // The active named canvas rides along in the same revision: one save is one
+    // write, one broadcast, instead of a second full canvases push 450ms later.
+    const active = syncCanvases().find((canvas) => canvas.id === state.activeCanvas);
+    if (active && !switchingCanvas) {
+      active.layout = payload;
+      active.savedAt = Date.now();
+      try {
+        window.localStorage.setItem(CANVAS_KEY, JSON.stringify({
+          canvases: state.canvases,
+          activeCanvas: state.activeCanvas,
+          tombstones: state.canvasTombstones || [],
+        }));
+      } catch {
+        /* quota: the Host copy still holds it */
+      }
+    }
+    if (!applyingRemote) {
+      void pushRemoteDocument(
+        {
+          layout: payload,
+          canvases: syncCanvases(),
+          activeCanvas: state.activeCanvas,
+          canvasTombstones: state.canvasTombstones || [],
+        },
+        clientId,
+        remoteRev
+      ).then((result) => {
+        if (result?.conflict) {
+          void resolvePushConflict();
+          return;
+        }
+        if (result?.tooLarge) {
+          pushIssueToast(t('sync.tooLarge'));
+          return;
+        }
+        if (!result) {
+          pushIssueToast(t('sync.pushFailed'));
+          return;
+        }
+        conflictRetries = 0;
+        if (result.rev) remoteRev = result.rev;
+        if (pendingSync) {
+          pendingSync = false;
+          void syncFromRemote();
+        }
+      });
+    }
+    renderCanvasButton();
+  }
+
+  let pushIssueAt = 0;
+  function pushIssueToast(message) {
+    const now = Date.now();
+    if (now - pushIssueAt < 30000) return;
+    pushIssueAt = now;
+    toast(message);
+  }
+
+  /** 409: another window wrote first. Union its cards into ours, then retry. */
+  let conflictRetries = 0;
+  async function resolvePushConflict() {
+    if (conflictRetries >= 2) {
+      conflictRetries = 0;
+      pushIssueToast(t('sync.conflict'));
+      return;
+    }
+    conflictRetries += 1;
+    const remote = await fetchRemoteLayout();
+    if (remote?.layout?.cards) {
+      const known = new Set(state.cards.map((card) => card.sessionId || card.id));
+      suppressSave = true;
+      try {
+        for (const card of remote.layout.cards) {
+          const key = card.sessionId || card.id;
+          if (!key || known.has(key)) continue;
+          if (card.kind === 'note') addNote({ ...card });
+          else if (card.kind === 'file') await addFileCard({ ...card, focus: false });
+          else if (card.sessionId) addSession({ ...card });
+          known.add(key);
+        }
+      } finally {
+        suppressSave = false;
+      }
+      remoteRev = remote.rev;
+    }
+    save();
   }
 
   async function restore() {
@@ -3108,7 +3562,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
       saved = null;
     }
     if (saved?.settings && typeof saved.settings === 'object') {
-      state.settings.inlineApprovals = Boolean(saved.settings.inlineApprovals);
+      state.settings = { ...state.settings, ...saved.settings };
     }
     approvals?.setEnabled?.(state.settings.inlineApprovals);
     if (!saved || !Array.isArray(saved.cards)) {
@@ -3130,11 +3584,6 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     state.savedView = typeof saved.zoom === 'number';
     if (typeof saved.zoom === 'number') state.zoom = clamp(saved.zoom, 0.3, 1.6);
     if (saved.pan && typeof saved.pan.x === 'number') state.pan = { x: saved.pan.x, y: saved.pan.y };
-    if (saved.board && saved.board.active) {
-      state.board.active = true;
-      state.board.key = saved.board.key || 'status';
-      btnBoard.classList.add('iwb-btn-active');
-    }
     for (const card of saved.cards) {
       if (card?.kind === 'note') {
         const note = addNote({ ...card });
@@ -3157,12 +3606,20 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
         y: card.y,
         w: card.w,
         h: card.h,
+        id: card.id,
+        pinned: card.pinned,
+        composerDraft: card.composerDraft || '',
+        autoTask: card.autoTask,
+        pipedFingerprints: card.pipedFingerprints,
+        pipeDepth: card.pipeDepth,
         pipeline: pipeTargets(card).length ? { targets: pipeTargets(card) } : null,
       });
+      const restored = state.cards.find((entry) => entry.sessionId === card.sessionId);
+      if (restored) restored.localMutatedAt = Number(card.updatedAt || 0);
     }
     for (const stack of saved.stacks || []) {
       const members = (stack.order || [])
-        .map((sessionId) => state.cards.find((card) => card.sessionId === sessionId))
+        .map((key) => state.cards.find((card) => card.id === key || card.sessionId === key))
         .filter(Boolean);
       if (members.length < 2) continue;
       const model = { id: 'st' + ++state.stackSeq, x: stack.x, y: stack.y, order: members.map((card) => card.id) };
@@ -3178,6 +3635,13 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     syncApprovalSessions();
     updateTodoBar();
     schedulePipelines();
+    if (saved.board && saved.board.active) {
+      state.board.active = true;
+      state.board.key = saved.board.key || 'status';
+      state.board.saved = new Map(Array.isArray(saved.board.saved) ? saved.board.saved : []);
+      btnBoard.classList.add('iwb-btn-active');
+      applyKanban();
+    }
     // The Host copy wins when it is newer (other window, other device, or a
     // previous browser session whose site data was cleared). Drop the restore's
     // pending write first: it must not fence off the initial remote read.
@@ -3193,11 +3657,15 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
       version: 1,
       updatedAt: Date.now(),
       zoom: state.zoom,
-      board: { active: state.board.active, key: state.board.key },
+      board: {
+        active: state.board.active,
+        key: state.board.key,
+        saved: state.board.active ? [...state.board.saved.entries()] : [],
+      },
       pan: state.pan,
       settings: { ...state.settings },
       cards: state.cards.map((card) => ({
-        id: card.kind === 'note' ? card.id : undefined,
+        id: card.id,
         sessionId: card.sessionId,
         title: card.title,
         workspace: card.workspace || '',
@@ -3208,6 +3676,9 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
         type: card.type || '',
         size: Number(card.size) || 0,
         composerDraft: card.composerDraft || '',
+        pipedFingerprints: card.pipedFingerprints || {},
+        pipeDepth: card.pipeDepth || 0,
+        updatedAt: card.localMutatedAt || 0,
         pinned: Boolean(card.pinned),
         pipeline: pipeTargets(card).length ? { targets: pipeTargets(card) } : null,
         x: card.x,
@@ -3218,7 +3689,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
       stacks: state.stacks.map((stack) => ({
         x: stack.x,
         y: stack.y,
-        order: stackCards(stack).map((card) => card.sessionId || card.id),
+        order: stackCards(stack).map((card) => card.id),
       })),
     };
   }
@@ -3269,7 +3740,21 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
   async function importLayout(file) {
     try {
       const text = await file.text();
-      applyLayout(JSON.parse(text), { toast: t('settings.imported') });
+      const parsed = JSON.parse(text);
+      if (!parsed || !Array.isArray(parsed.cards)) throw new Error(t('settings.importInvalid'));
+      const choice = await confirmChoice({
+        title: t('settings.importTitle'),
+        message: t('settings.importMessage'),
+        options: [
+          { id: 'cancel', label: t('confirm.cancel') },
+          { id: 'import', label: t('settings.import'), primary: true },
+        ],
+      });
+      if (choice !== 'import') return;
+      const snapshot = snapshotBoard();
+      pushUndo(() => undoBoard(snapshot));
+      await applyLayout(parsed, { toast: t('settings.imported') });
+      toast(t('settings.imported'), t('undo.action'), undoLast);
     } catch (error) {
       toast(error?.message || t('settings.importFailed'));
     }
@@ -3278,6 +3763,9 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
   // ── Host-backed layout (persistence + multi-window sync) ──────────────
   let interactionActive = false;
   let remoteRev = 0;
+  let pendingSync = false;
+  // Hosts older than the unified-document API need the separate canvases push.
+  let hostLegacy = false;
   let localUpdatedAt = 0;
   // True between "no local cache" and the first Host sync: saving in that window
   // would push an empty board over the Host copy (real data loss).
@@ -3288,19 +3776,78 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
   // drag is never undone by our own revision.
   const clientId = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
+  /** Mark a card as locally edited so merge sync keeps our version of it. */
+  function touch(card) {
+    if (card) card.localMutatedAt = Date.now();
+  }
+
+  /**
+   * Card-level merge instead of whole-document replace: remote-only cards are
+   * added, shared cards adopt the remote version only when it is newer than our
+   * last local edit, and local-only cards survive. Never yanks the local view.
+   */
+  function mergeRemoteLayout(remoteLayout) {
+    const remoteCards = Array.isArray(remoteLayout.cards) ? remoteLayout.cards : [];
+    const localByKey = new Map(state.cards.map((card) => [card.sessionId || card.id, card]));
+    for (const rc of remoteCards) {
+      const key = rc.sessionId || rc.id;
+      if (!key) continue;
+      const local = localByKey.get(key);
+      if (!local) {
+        if (rc.kind === 'note') addNote({ ...rc });
+        else if (rc.kind === 'file') void addFileCard({ ...rc, focus: false });
+        else if (rc.sessionId) addSession({ ...rc });
+        continue;
+      }
+      const remoteAt = Number(rc.updatedAt || 0);
+      if (remoteAt <= (local.localMutatedAt || 0)) continue;
+      local.x = rc.x;
+      local.y = rc.y;
+      local.w = rc.w;
+      local.h = rc.h;
+      local.pinned = Boolean(rc.pinned);
+      local.title = rc.title || local.title;
+      local.updatedAt = remoteAt;
+      local.el.style.left = local.x + 'px';
+      local.el.style.top = local.y + 'px';
+      local.el.style.width = local.w + 'px';
+      local.el.style.height = local.h + 'px';
+      local.el.classList.toggle('iwb-pinned', local.pinned);
+      if (local.kind === 'note') {
+        local.note = rc.note || '';
+        local.viewMode = rc.viewMode || local.viewMode;
+        noteBody(local);
+      } else if (local.kind === 'session') {
+        local.composerDraft = rc.composerDraft || '';
+        local.pipeline = rc.pipeline || null;
+        renderFoot(local);
+        renderPipeBadge(local);
+      }
+    }
+    schedulePipelines();
+    updateCounts();
+    updateEmptyState();
+  }
+
   async function syncFromRemote(options) {
     const remote = await fetchRemoteLayout();
     if (!remote || !remote.layout) return false;
+    hostLegacy = Boolean(remote.legacy);
     remoteRev = remote.rev;
-    if (remote.updatedAt <= localUpdatedAt) return false;
-    if (interactionActive) return false; // never rebuild the board mid-drag
-    if (saveTimer) return false; // local edits are still unsaved: don't clobber them
+    if (remote.issue === 'recovered' && firstRemoteSync) toast(t('sync.recovered'));
+    if (!options?.force && remote.updatedAt <= localUpdatedAt) return false;
+    if (interactionActive || saveTimer) {
+      // Never rebuild mid-drag or over unsaved edits; retry once they settle.
+      pendingSync = true;
+      return false;
+    }
     applyingRemote = true;
     suppressSave = true;
     clearTimeout(saveTimer);
     try {
-      applyLayout(remote.layout, options);
+      mergeRemoteLayout(remote.layout);
       localUpdatedAt = remote.updatedAt;
+      void loadCanvases({ keepActive: true });
       // Cache the Host copy so the board still restores when the Host is away.
       try {
         const cached = { ...remote.layout, updatedAt: remote.updatedAt };
@@ -3319,14 +3866,30 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
       suppressSave = false;
       clearTimeout(saveTimer);
     }
+    save();
     return true;
   }
 
   function startRemoteSync() {
-    const stop = subscribeRemoteLayout((rev, sourceId) => {
+    const stop = subscribeRemoteLayout((rev, sourceId, kind) => {
+      if (kind === 'save-error') {
+        pushIssueToast(t('sync.saveFailed'));
+        return;
+      }
+      if (kind === 'save-ok' || kind === 'hello') return;
       if (rev === remoteRev) return;
       remoteRev = rev;
       if (sourceId && sourceId === clientId) return; // our own write
+      if (kind === 'canvases' || kind === undefined) {
+        // Legacy hosts broadcast canvases-only writes without a kind; those must
+        // not trigger a full layout re-apply (it clobbers newer local cards).
+        void loadCanvases({ keepActive: true });
+        return;
+      }
+      if (kind === 'tasks') {
+        void taskStore.pull?.();
+        return;
+      }
       void syncFromRemote();
     });
     if (stop) stopRemoteSync = stop;
@@ -3373,6 +3936,23 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
   let panOrigin = null;
 
   let skipCanvasAutofocus = false;
+  // The canvas advertises arrow/Enter navigation in its aria-label; honour that
+  // when focus parks here (Esc) by delegating to the focused or first card.
+  canvas.addEventListener('keydown', (event) => {
+    if (event.target !== canvas || !state.cards.length) return;
+    const handled = ['Enter', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'o', 'O', 'p', 'P', 'c', 'C', '/', 't', 'T', ']', '['];
+    if (!handled.includes(event.key)) return;
+    event.preventDefault();
+    const first = state.cards.find((card) => card.id === state.focusedId) || cardOrder()[0];
+    focusCard(first, { announce: false, reveal: false });
+    first.el.dispatchEvent(new KeyboardEvent('keydown', {
+      key: event.key,
+      code: event.code,
+      shiftKey: event.shiftKey,
+      bubbles: true,
+      cancelable: true,
+    }));
+  });
   canvas.addEventListener('focus', () => {
     // Escape parks focus on the canvas; entering it any other way moves to a card.
     if (skipCanvasAutofocus) {
@@ -3448,12 +4028,16 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
         }
       }
       event.preventDefault();
+      // Firefox reports lines/pages instead of pixels; normalise before panning.
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1;
+      const deltaX = event.deltaX * unit;
+      const deltaY = event.deltaY * unit;
       if (event.ctrlKey || event.metaKey) {
-        const delta = clamp(event.deltaY, -50, 50);
+        const delta = clamp(deltaY, -50, 50);
         zoomAt(event.clientX, event.clientY, state.zoom * Math.exp(-delta * 0.0016));
       } else {
-        state.pan.x -= event.deltaX;
-        state.pan.y -= event.deltaY;
+        state.pan.x -= deltaX;
+        state.pan.y -= deltaY;
         applyView();
       }
     },
@@ -3483,7 +4067,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
   zoomOut.addEventListener('click', () => zoomBy(-0.12));
   btnNote.addEventListener('click', (event) => {
     event.stopPropagation();
-    const card = addNote({ focus: true });
+    const card = addNote();
     if (card) toast(t('note.added'));
   });
 
@@ -3537,11 +4121,20 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
   document.addEventListener('pointerdown', onPipePointerDown, true);
 
   const onKey = (event) => {
-    if (event.target instanceof HTMLElement && event.target.matches('input, textarea')) return;
+    if (event.target instanceof HTMLElement && event.target.matches('input, textarea, select, [contenteditable]')) return;
     if (!root.isConnected) return;
+    const inBoard = root.contains(event.target);
     if ((event.metaKey || event.ctrlKey) && (event.key === 'a' || event.key === 'A')) {
+      // Select-all belongs to the board only while focus is inside it.
+      if (!inBoard) return;
       event.preventDefault();
       selectAll();
+      return;
+    }
+    if ((event.metaKey || event.ctrlKey) && (event.key === 'z' || event.key === 'Z')) {
+      if (!inBoard) return;
+      event.preventDefault();
+      undoLast();
       return;
     }
     if (event.key === 'Escape') {
@@ -3549,10 +4142,14 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
       closePipeMenu();
       closeMoreMenu();
       closeCanvasMenu();
-      document.removeEventListener('pointerdown', onMorePointerDown, true);
-      document.removeEventListener('pointerdown', onCanvasPointerDown, true);
       closeKanbanMenu();
+      modelMenu.close();
+      settingsMenu.close();
+      workspaceMenu.close();
+      arrangeMenu.close();
+      return;
     }
+    if (!inBoard) return;
     if (event.key === '0') fitView();
     else if (event.key === '+' || event.key === '=') zoomBy(0.12);
     else if (event.key === '-') zoomBy(-0.12);
@@ -3588,6 +4185,7 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
       getActiveCanvas: () => state.activeCanvas,
       requestNewBlankCanvas,
       requestSwitchCanvas,
+      confirmChoice,
       saveCanvasAs,
       storeCanvases,
       addSession,
@@ -3685,6 +4283,13 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
         clearKanbanHeads();
         document.removeEventListener('pointerdown', onPipePointerDown, true);
         document.removeEventListener('pointerdown', onKanbanPointerDown, true);
+        document.removeEventListener('pointerdown', onCanvasPointerDown, true);
+        document.removeEventListener('pointerdown', onMorePointerDown, true);
+        fileInput.remove();
+        for (const card of state.cards) {
+          if (card.objectUrl) URL.revokeObjectURL(card.objectUrl);
+        }
+        approvals?.dispose?.();
         modelMenu.dispose();
         arrangeMenu.dispose();
         settingsMenu.dispose();

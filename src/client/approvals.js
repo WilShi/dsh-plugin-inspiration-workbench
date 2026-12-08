@@ -36,6 +36,7 @@ export function createApprovalHub() {
     const entry = pending.get(id);
     if (!entry) return false;
     pending.delete(id);
+    if (entry.timer) clearTimeout(entry.timer);
     notify();
     try {
       entry.resolve(outcome);
@@ -57,6 +58,9 @@ export function createApprovalHub() {
         reason: raw?.displayReason || raw?.reason || '',
         resolve,
       };
+      // A request nobody answers must not hang the host waterfall forever.
+      entry.timer = setTimeout(() => settle(id, OUTCOME_CANCELLED), 5 * 60 * 1000);
+      entry.timer.unref?.();
       pending.set(id, entry);
       notify();
       const signal = raw?.signal;
@@ -110,6 +114,9 @@ export function createApprovalHub() {
       return [...pending.values()].some((entry) => entry.sessionId === sessionId);
     },
     request,
+    dispose() {
+      for (const id of [...pending.keys()]) settle(id, OUTCOME_CANCELLED);
+    },
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);

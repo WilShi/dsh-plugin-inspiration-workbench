@@ -141,7 +141,7 @@
   min-height: 36px;
   padding: 0 13px;
   color: var(--dsw-alias-label-caption);
-  font-size: 10.5px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -229,7 +229,7 @@
   gap: 7px;
   min-width: 0;
   color: var(--dsw-alias-label-caption);
-  font-size: 10px;
+  font-size: 11px;
   line-height: 15px;
 }
 
@@ -252,7 +252,7 @@
   border-radius: 5px;
   background: var(--dsw-alias-bg-layer-2);
   color: var(--dsw-alias-label-tertiary);
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 450;
   line-height: 14px;
   white-space: nowrap;
@@ -326,7 +326,7 @@
 .iwb-task-detail-time {
   margin-top: 7px;
   color: var(--dsw-alias-label-caption);
-  font-size: 10.5px;
+  font-size: 11px;
   line-height: 16px;
 }
 
@@ -527,7 +527,7 @@
   border-radius: var(--dsw-radius-sm);
   background: var(--dsw-alias-bg-layer-1);
   color: var(--dsw-alias-label-tertiary);
-  font-size: 10.5px;
+  font-size: 11px;
   line-height: 15px;
 }
 
@@ -536,7 +536,7 @@
   gap: 8px;
   margin-top: 20px;
   color: var(--dsw-alias-label-caption);
-  font-size: 10.5px;
+  font-size: 11px;
   line-height: 17px;
   overflow-wrap: anywhere;
 }
@@ -595,14 +595,14 @@
 .iwb-task-event-time {
   flex: 0 0 auto;
   color: var(--dsw-alias-label-caption);
-  font-size: 10px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
 
 .iwb-task-event-note {
   margin-top: 10px;
   color: var(--dsw-alias-label-caption);
-  font-size: 10.5px;
+  font-size: 11px;
 }
 
 .iwb-task-state {
@@ -887,7 +887,7 @@
 .iwb-task-draft-meta {
   min-height: 15px;
   color: var(--dsw-alias-label-caption);
-  font-size: 10.5px;
+  font-size: 11px;
   line-height: 15px;
   overflow-wrap: anywhere;
 }
@@ -972,7 +972,7 @@
 
 .iwb-task-plan-number {
   color: var(--dsw-alias-label-caption);
-  font-size: 9.5px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   line-height: 14px;
 }
@@ -1017,7 +1017,7 @@
 
 .iwb-task-plan-dependency {
   color: var(--dsw-alias-label-caption);
-  font-size: 10px;
+  font-size: 11px;
   line-height: 15px;
   overflow-wrap: anywhere;
 }
@@ -1041,7 +1041,7 @@
   border-radius: 6px;
   background: var(--dsw-alias-bg-base);
   color: var(--dsw-alias-label-tertiary);
-  font-size: 10.5px;
+  font-size: 11px;
   line-height: 16px;
 }
 
@@ -1243,8 +1243,8 @@
 }
 .iwb-task-node-info { min-width: 0; display: flex; align-items: center; gap: 8px; }
 .iwb-task-node-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 500; }
-.iwb-task-node-kind { flex: 0 0 auto; color: var(--dsw-alias-label-caption); font-size: 10px; }
-.iwb-task-node-status { flex: 0 0 auto; font-size: 10.5px; white-space: nowrap; }
+.iwb-task-node-kind { flex: 0 0 auto; color: var(--dsw-alias-label-caption); font-size: 11px; }
+.iwb-task-node-status { flex: 0 0 auto; font-size: 11px; white-space: nowrap; }
 .iwb-task-node-status.is-done { color: var(--dsw-alias-state-success-primary); }
 .iwb-task-node-status.is-running { color: var(--dsw-alias-label-deep-diving); }
 .iwb-task-node-status.is-blocked, .iwb-task-node-status.is-needs_input { color: var(--dsw-alias-state-error-primary); }

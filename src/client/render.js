@@ -235,6 +235,11 @@ export function createRenderers(deps) {
   }
 
   async function submitAnswer(card, pending, draft) {
+    const empty = pending.items.every((item) => !(draft.selections[item.id] || []).length && !(draft.custom[item.id] || '').trim());
+    if (empty) {
+      toast(t('answer.empty'));
+      return;
+    }
     const answers = pending.items.map((item) => {
       const selected = draft.selections[item.id] || [];
       const custom = (draft.custom[item.id] || '').trim();
@@ -293,8 +298,7 @@ export function createRenderers(deps) {
             for (const sibling of list.querySelectorAll('.iwb-question-option')) {
               sibling.classList.toggle('selected', (draft.selections[item.id] || []).includes(sibling.textContent));
             }
-            const single = pending.items.length === 1 && !item.multiSelect;
-            if (single) void submitAnswer(card, pending, draft);
+            // Single-choice clicks select only; submitting stays explicit.
           });
           list.appendChild(button);
         }

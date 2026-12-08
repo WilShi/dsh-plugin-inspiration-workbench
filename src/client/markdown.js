@@ -185,7 +185,7 @@ function appendMarkdownLite(parent, text) {
 
     const heading = line.match(/^(#{1,6})\s+(.*)$/);
     if (heading) {
-      const node = el('div', 'iwb-md-h iwb-md-h' + heading[1].length);
+      const node = el('h' + heading[1].length, 'iwb-md-h iwb-md-h' + heading[1].length);
       appendInline(node, heading[2]);
       parent.appendChild(node);
       index += 1;
