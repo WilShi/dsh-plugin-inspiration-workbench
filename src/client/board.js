@@ -824,8 +824,9 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     // A brand-new note lands in the middle of the current view, ready to type.
     const slot = fresh && typeof x !== 'number'
       ? {
-          x: Math.round((canvas.clientWidth / 2 - state.pan.x) / state.zoom - DEFAULT_W / 2),
-          y: Math.round((canvas.clientHeight / 2 - state.pan.y) / state.zoom - DEFAULT_H / 2),
+          // Cascade successive fresh notes so they never land exactly on top of each other.
+          x: Math.round((canvas.clientWidth / 2 - state.pan.x) / state.zoom - DEFAULT_W / 2) + (state.cards.length % 4) * 32,
+          y: Math.round((canvas.clientHeight / 2 - state.pan.y) / state.zoom - DEFAULT_H / 2) + (state.cards.length % 4) * 28,
         }
       : nextSlot();
     const card = {
