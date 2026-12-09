@@ -46,6 +46,12 @@ DSH 一次只能打开一个会话：想同时看三条线的进展，只能来�
 |---|---|
 | ![note template](docs/screenshots/pipeline-note-template.png) | ![note replace](docs/screenshots/pipeline-note-replace.png) |
 
+| 删除便签可撤销 | 删除画布需确认 | 1024px 窄屏工具栏换行 |
+|---|---|---|
+| ![undo](docs/screenshots/undo-toast.png) | ![confirm](docs/screenshots/confirm-dialog.png) | ![responsive](docs/screenshots/responsive-1024.png) |
+
+> 截图均使用纯合成演示数据（示例会话 / 示例便签），不含任何真实会话、工作区路径或个人信息；侧栏在截图时收起。
+
 ---
 
 ## 功能 / Features
