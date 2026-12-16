@@ -5,7 +5,7 @@
 
 [![npm](https://img.shields.io/npm/v/dsh-plugin-inspiration-workbench.svg)](https://www.npmjs.com/package/dsh-plugin-inspiration-workbench)
 [![license](https://img.shields.io/npm/l/dsh-plugin-inspiration-workbench.svg)](./LICENSE)
-[![dsh](https://img.shields.io/badge/dsh-0.2.1--rc.5%20%7C%200.2.2--rc.1-blue)](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin)
+[![dsh](https://img.shields.io/badge/dsh-0.2.2--rc.5%20%7C%200.3.0--rc.2-blue)](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin)
 
 DSH 一次只能打开一个会话：想同时看三条线的进展，只能来回切标签、丢掉上下文。
 这个插件把会话变成卡片：可以并排看、叠成一摞、按状态分栏、把一张卡的结论引用/流水线喂给另一张卡。
@@ -148,8 +148,11 @@ ln -s "$PWD" ~/.dsh/profiles/<profile>/node_modules/@local/dsh-inspiration-workb
 
 | DSH | 状态 |
 |---|---|
-| `0.2.2-rc.1` | ✅ 完整验证 |
-| `0.2.1-rc.5` | ✅ 完整验证 |
+| `0.3.0-rc.2` | ✅ 完整验证（隔离环境：Playwright 32/32，Host API 200） |
+| `0.2.2-rc.5` | ✅ 完整验证（隔离环境：Playwright 32/32，Host API 200） |
+| `0.2.2-rc.1`、`0.2.1-rc.5` | ✅ 0.14.1 及以前验证 |
+
+0.3.0 删除了两个旧接口，插件已做能力检测双轨：Host 授权优先使用 0.3 WebRoute 默认 `auth: 'required'` 交给 handler 的已认证 Peer（0.2.2 无 Peer，仍走 `connection.requestRejection()`；0.3 无 Peer 时用注入作用域里的 `connection.admit()`）；模型目录优先 `remote.models.catalog()`，旧版回退 `remote.session.modelCatalog()`。
 
 只支持 **web 平台**（桌面版 / 浏览器版都包含 web UI）。远程模型、模型目录和提问接口缺失时会降级：核心画布、任务和本地拓扑可用，AI 规划与对应原生能力需要宿主提供接口。
 
@@ -167,6 +170,12 @@ ln -s "$PWD" ~/.dsh/profiles/<profile>/node_modules/@local/dsh-inspiration-workb
 ---
 
 ## 更新日志 / Changelog
+
+### v0.15.0
+
+- **DSH 0.3.0-rc.2 适配**：Host 侧 `connection.requestRejection()` 在 0.3.0 已删除 → 改用 0.3 WebRoute 默认鉴权（required）传入的已认证 Peer，0.2.2 继续走 `requestRejection()`，无 Peer 时再经注入作用域调用 `connection.admit()`（`{peer}` / `{rejection}`，0.2.2 也有）。未认证请求仍 fail-closed 返回 401。
+- **模型目录双轨**：`remote.session.modelCatalog()` 在 0.3.0 迁到 `remote.models.catalog()`；优先前者，旧版自动回退旧方法（`ctx.get('remote.models')` 探测，不在 0.2.2 注入不存在的服务）。
+- **验证**：新增 Host 授权与模型目录双轨单测（81 项全过）；`verify.mjs` 适配 0.3 的「开始使用」登录弹层与层叠便签卡；0.3.0-rc.2 与 0.2.2-rc.5 隔离环境 Playwright 均 32/32 通过，`/api/inspiration-workbench/layout` 带 cookie GET/PUT 200、无 cookie 401。
 
 ### v0.14.1
 

@@ -771,12 +771,35 @@ export function createSessionsAdapter(ctx) {
     }
   };
 
+  /**
+   * Resolve the model-catalog call across DSH generations.
+   *
+   * DSH 0.3.0 moved the catalog from `remote.session.modelCatalog()` to
+   * `remote.models.catalog()` and made the new namespace a Cordis service
+   * (`remote.models`). `ctx.get()` reads it without declaring an inject that
+   * does not exist on 0.2.2; the old modelCatalog stays as the fallback.
+   */
+  function modelCatalogRemote() {
+    const read = (fn) => {
+      try {
+        return fn();
+      } catch {
+        return undefined;
+      }
+    };
+    const models = read(() => ctx.get?.('remote.models')) ?? read(() => ctx.get?.('remote')?.models);
+    if (typeof models?.catalog === 'function') return () => models.catalog();
+    const session = read(() => ctx.get?.('remote.session')) ?? remoteSession();
+    if (typeof session?.modelCatalog === 'function') return () => session.modelCatalog();
+    return undefined;
+  }
+
   let catalogCache = null;
   let catalogAt = 0;
   let catalogPromise = null;
 
   async function modelCatalog() {
-    if (!remoteSession()?.modelCatalog) {
+    if (!modelCatalogRemote()) {
       catalogCache = { groups: [] };
       catalogAt = Date.now();
       return catalogCache;
@@ -789,9 +812,9 @@ export function createSessionsAdapter(ctx) {
     }
     if (!catalogPromise) {
       catalogPromise = (async () => {
-        const remote = remoteSession();
-        if (!remote?.modelCatalog) throw new Error('当前版本没有提供模型目录');
-        const result = await remote.modelCatalog();
+        const call = modelCatalogRemote();
+        if (!call) throw new Error('当前版本没有提供模型目录');
+        const result = await call();
         if (!result?.ok) throw new Error(result?.error?.message || '读取模型目录失败');
         catalogCache = result.value;
         catalogAt = Date.now();

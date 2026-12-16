@@ -11,7 +11,7 @@
  */
 
 import { existsSync, readdirSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const CACHE_ROOTS = [
@@ -69,6 +69,16 @@ page.on('console', (message) => {
   }
 });
 
+// DSH 0.3.0 may open an account sign-in dialog ("开始使用" / "Get started") once
+// the page settles. It has no "稍后配置" button, so dismiss it through its dialog
+// control whenever Playwright is about to interact with the page.
+await page.addLocatorHandler(
+  page.getByRole('dialog').filter({ hasText: /开始使用|Get started/ }),
+  async (dialog) => {
+    await dialog.getByRole('button', { name: /关闭|Close/ }).click().catch(() => {});
+  },
+);
+
 try {
   await page.goto(url, { waitUntil: 'networkidle', timeout: 60000 });
   await page.waitForTimeout(2500);
@@ -85,6 +95,15 @@ try {
   if (await resume.count()) {
     await resume.first().click().catch(() => {});
     await page.waitForTimeout(600);
+  }
+
+  // DSH 0.3.0 opens an account sign-in dialog ("开始使用" / "Get started") on a
+  // profile without a model credential; it has no "稍后配置" button, so close it
+  // through its dialog control before the sidebar is reachable.
+  const signInDialog = page.getByRole('dialog').filter({ hasText: /开始使用|Get started/ });
+  if (await signInDialog.count()) {
+    await signInDialog.first().getByRole('button', { name: /关闭|Close/ }).click().catch(() => {});
+    await page.waitForTimeout(700);
   }
 
   const nav = page.getByRole('button', { name: '灵感工作台' });
@@ -121,9 +140,12 @@ try {
     await page.waitForTimeout(800);
   }
 
-  await page.locator('.iwb-note-toggle-button').filter({ hasText: '源码' }).first().click();
+  // Two cascaded note cards overlap: the last-created one is on top and its
+  // controls are the ones a pointer can reach.
+  await page.locator('.iwb-note-toggle-button').filter({ hasText: '源码' }).last().click();
   const noteCheck = await page.evaluate(() => {
-    const area = document.querySelector('.iwb-note-input');
+    const area = [...document.querySelectorAll('.iwb-note-input')].find((node) => !node.hidden)
+      || document.querySelector('.iwb-note-input');
     if (!area) return { skipped: true };
     area.focus();
     area.value = 'verify-script';
@@ -607,7 +629,9 @@ try {
 
   record('no page errors', pageErrors.length === 0, pageErrors.slice(0, 3).join(' / '));
 } catch (error) {
-  record('run completed', false, String(error).slice(0, 200));
+  console.error(String(error));
+  await page.screenshot({ path: join(tmpdir(), 'inspiration-workbench-verify-fail.png') }).catch(() => {});
+  record('run completed', false, String(error).slice(0, 1200));
 } finally {
   await browser.close();
 }

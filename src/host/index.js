@@ -280,22 +280,59 @@ function readBody(req, limit) {
   });
 }
 
-/** The workbench panel is only reachable from an authenticated page; fail closed. */
-function authorize(ctx, req, res) {
+function reject(res, status) {
+  const code = status === 403 || status === 503 ? status : 401;
+  const body = code === 401 ? 'Unauthorized' : code === 403 ? 'Forbidden' : 'Service Unavailable';
+  res.writeHead(code, { 'content-type': 'text/plain' }).end(body);
+  return false;
+}
+
+/**
+ * The workbench panel is only reachable from an authenticated page; fail closed.
+ *
+ * DSH 0.3.0's WebRoute auth defaults to required, and its webserver hands the
+ * admitted Peer to the route handler as the third argument: a request that
+ * reaches us with a Peer has already been authenticated and source-checked.
+ *
+ * DSH 0.2.2 has no WebRoute auth field, so its handler receives no Peer and we
+ * authorize ourselves with connection.requestRejection(). 0.3.0 removed that
+ * method; when the route auth was relaxed to anonymous (no Peer), fall back to
+ * connection.admit() through an inject scope that supplies the sub-service
+ * admit() reads (0.2.2 has no connection.authentication, so that scope never
+ * activates there and requestRejection stays the active path).
+ */
+function authorize(ctx, req, res, peer, admitRequest) {
+  if (peer !== undefined) return true;
+
   let connection;
   try {
     connection = ctx.get?.('connection');
   } catch {
     connection = undefined;
   }
-  if (!connection?.requestRejection) {
-    res.writeHead(401, { 'content-type': 'text/plain' }).end('Unauthorized');
-    return false;
+
+  if (typeof connection?.requestRejection === 'function') {
+    let rejection;
+    try {
+      rejection = connection.requestRejection(req);
+    } catch {
+      rejection = 401;
+    }
+    if (rejection === undefined) return true;
+    return reject(res, rejection);
   }
-  const rejection = connection.requestRejection(req);
-  if (rejection === undefined) return true;
-  res.writeHead(rejection, { 'content-type': 'text/plain' }).end(rejection === 401 ? 'Unauthorized' : 'Forbidden');
-  return false;
+
+  if (typeof admitRequest === 'function') {
+    let admission;
+    try {
+      admission = admitRequest(req);
+    } catch {
+      admission = undefined;
+    }
+    if (admission && admission.peer !== undefined) return true;
+    return reject(res, admission?.rejection);
+  }
+  return reject(res, 401);
 }
 
 function sendJson(res, code, body) {
@@ -310,12 +347,24 @@ export function apply(ctx) {
   const store = createStore();
   const disposers = [];
 
+  /**
+   * 0.3.0 exposes connection.admit() but calling it from this plugin's context
+   * reads connection.authentication, which needs to be declared in the caller's
+   * inject. 0.2.2 has no connection.authentication service, so this scope stays
+   * dormant there and never blocks the plugin.
+   */
+  let admitRequest;
+  ctx.inject?.(['connection', 'connection.authentication'], (scope) => {
+    admitRequest = (request) => scope.connection.admit(request);
+    scope.effect?.(() => () => { admitRequest = undefined; }, 'inspiration-workbench: connection admission');
+  });
+
   disposers.push(
     server.register({
       kind: 'prefix',
       path: API_PREFIX,
-      handler: (req, res) => {
-        if (!authorize(ctx, req, res)) return;
+      handler: (req, res, peer) => {
+        if (!authorize(ctx, req, res, peer, admitRequest)) return;
         const url = new URL(req.url || '/', 'http://inspiration-workbench.invalid');
         const route = url.pathname.slice(API_PREFIX.length) || '/';
 
