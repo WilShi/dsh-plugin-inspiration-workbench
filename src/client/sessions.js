@@ -745,11 +745,13 @@ export function createSessionsAdapter(ctx) {
   }
 
   async function answerQuestion(sessionId, callId, answers) {
-    let remote;
-    try {
-      remote = ctx.remote?.userQuestions;
-    } catch {
-      remote = undefined;
+    let remote = lookupService('remote:userQuestions', 'remote.userQuestions');
+    if (!remote) {
+      try {
+        remote = ctx.remote?.userQuestions;
+      } catch {
+        remote = undefined;
+      }
     }
     if (!remote?.answer) throw new Error('当前版本没有提供提问回答');
     const result = await remote.answer(sessionId, callId, { answers });
@@ -763,7 +765,31 @@ export function createSessionsAdapter(ctx) {
     await binding.session.loadOlder();
   }
 
+  /**
+   * Read a Cordis service under either associated-key spelling.
+   *
+   * DSH 0.4.0-rc.1 renamed associated service keys from dots to colons
+   * (`remote.session` → `remote:session`) while keeping a silent dot → colon
+   * normalization for old plugins. `ctx.get()` bypasses the inject
+   * requirement, so probing both spellings reads the same service on 0.3 and
+   * 0.4 without adding a key that older DSH never provides to the static
+   * `inject` list (which would wait forever).
+   */
+  function lookupService(...names) {
+    for (const name of names) {
+      try {
+        const service = ctx.get?.(name);
+        if (service !== undefined) return service;
+      } catch {
+        /* some Cordis generations reject an unknown key spelling */
+      }
+    }
+    return undefined;
+  }
+
   const remoteSession = () => {
+    const scoped = lookupService('remote:session', 'remote.session');
+    if (scoped !== undefined) return scoped;
     try {
       return ctx.get?.('remote')?.session;
     } catch {
@@ -787,9 +813,9 @@ export function createSessionsAdapter(ctx) {
         return undefined;
       }
     };
-    const models = read(() => ctx.get?.('remote.models')) ?? read(() => ctx.get?.('remote')?.models);
+    const models = lookupService('remote:models', 'remote.models') ?? read(() => ctx.get?.('remote')?.models);
     if (typeof models?.catalog === 'function') return () => models.catalog();
-    const session = read(() => ctx.get?.('remote.session')) ?? remoteSession();
+    const session = remoteSession();
     if (typeof session?.modelCatalog === 'function') return () => session.modelCatalog();
     return undefined;
   }
@@ -950,17 +976,36 @@ export function createSessionsAdapter(ctx) {
   }
 
   /**
+   * Main directory of one Workspace. DSH 0.4 keeps `WorkspaceView.path` on the
+   * wire (it is the default environment's main directory) although the Host
+   * entity lost its `path`. Fall back to the environment record if a build
+   * drops the convenience field.
+   */
+  function workspaceMainPath(workspace, service) {
+    if (typeof workspace?.path === 'string' && workspace.path) return workspace.path;
+    try {
+      const environments = service?.environments?.getSnapshot?.() || [];
+      const environment = environments.find((entry) => entry?.environmentId === workspace?.defaultEnvironmentId);
+      const dir = (environment?.resources || []).find((resource) => resource?.kind === 'dir') || environment?.resources?.[0];
+      return typeof dir?.path === 'string' ? dir.path : '';
+    } catch {
+      return '';
+    }
+  }
+
+  /**
    * Workspaces the sidebar shows, in sidebar order. Empty when the build has no
    * Workspace controller, in which case the caller falls back to the default.
    */
   function listWorkspaces() {
     try {
-      const snapshot = workspacesService()?.list?.getSnapshot?.() || {};
+      const service = workspacesService();
+      const snapshot = service?.list?.getSnapshot?.() || {};
       return (snapshot.items || [])
         .map((item) => ({
           id: item.workspaceId,
           title: item.title || item.name || '',
-          path: item.path || '',
+          path: workspaceMainPath(item, service),
           sessionIds: item.sessionIds || [],
         }))
         .filter((item) => Boolean(item.id));
@@ -1004,7 +1049,7 @@ export function createSessionsAdapter(ctx) {
     return {
       id: String(id),
       title: workspace.title || path.split('/').filter(Boolean).pop() || path,
-      path: workspace.path || path,
+      path: workspaceMainPath(workspace, service) || path,
       sessionIds: workspace.sessionIds || [],
     };
   }

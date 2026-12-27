@@ -282,11 +282,26 @@ try {
   if (keyboard.count > 1) {
     await page.keyboard.press('ArrowRight');
     await page.waitForTimeout(350);
-    const afterRight = await page.evaluate(() => {
+    let afterRight = await page.evaluate(() => {
       const cards = [...document.querySelectorAll('.iwb-card')];
       const focused = document.querySelector('.iwb-card.iwb-focus');
       return { index: focused ? cards.indexOf(focused) : -1 };
     });
+    // moveFocus only goes forward in the requested direction: a right-most
+    // focused card legitimately has nowhere to go. Try the other directions
+    // before calling the keyboard navigation broken.
+    if (afterRight.index === keyboard.index) {
+      for (const key of ['ArrowLeft', 'ArrowDown', 'ArrowUp']) {
+        await page.keyboard.press(key);
+        await page.waitForTimeout(350);
+        afterRight = await page.evaluate(() => {
+          const cards = [...document.querySelectorAll('.iwb-card')];
+          const focused = document.querySelector('.iwb-card.iwb-focus');
+          return { index: focused ? cards.indexOf(focused) : -1 };
+        });
+        if (afterRight.index !== keyboard.index) break;
+      }
+    }
     record('arrow keys move card focus', afterRight.index !== keyboard.index, `${keyboard.index} → ${afterRight.index}`);
 
     const beforeNudge = await page.evaluate(() => {

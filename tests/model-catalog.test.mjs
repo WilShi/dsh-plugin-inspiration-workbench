@@ -88,3 +88,46 @@ test('modelCatalog surfaces a failed Remote result and retries on the next call'
   fail = false;
   assert.deepEqual(await adapter.modelCatalog(), CATALOG);
 });
+
+test('0.4.0: modelCatalog reads the colon remote:models service first', async () => {
+  const calls = [];
+  const adapter = makeAdapter((name) => {
+    if (name === 'remote:models') {
+      return {
+        catalog: async () => {
+          calls.push('remote:models.catalog');
+          return { ok: true, value: CATALOG };
+        },
+      };
+    }
+    if (name === 'remote.models') throw new Error('dot key must not win over the colon key');
+    return undefined;
+  });
+  assert.deepEqual(await adapter.modelCatalog(), CATALOG);
+  assert.deepEqual(calls, ['remote:models.catalog']);
+});
+
+test('0.4.0: remoteSession reads the colon remote:session service (model picker)', () => {
+  const adapter = makeAdapter((name) => {
+    if (name === 'remote:session') return { selectModel: async () => ({ ok: true }) };
+    return undefined;
+  });
+  assert.equal(adapter.hasModelPicker(), true);
+});
+
+test('0.4.0: answerQuestion reads the colon remote:userQuestions service', async () => {
+  const seen = [];
+  const adapter = makeAdapter((name) => {
+    if (name === 'remote:userQuestions') {
+      return {
+        answer: async (sessionId, callId, payload) => {
+          seen.push([sessionId, callId, payload]);
+          return { ok: true, value: { answered: true } };
+        },
+      };
+    }
+    return undefined;
+  });
+  assert.deepEqual(await adapter.answerQuestion('s1', 'c1', ['A']), { answered: true });
+  assert.deepEqual(seen, [['s1', 'c1', { answers: ['A'] }]]);
+});

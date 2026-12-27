@@ -12,6 +12,8 @@ import { apply } from '../src/host/index.js';
  *   0.3.0 — WebRoute auth defaults to required and the webserver passes the
  *           admitted Peer to the handler; connection.requestRejection() is gone
  *           and connection.admit() needs connection.authentication in inject.
+ *   0.4.0 — the associated service key moved to connection:authentication;
+ *           the old dot spelling is still normalized to the same service.
  *   0.2.2 — no WebRoute auth field; connection.requestRejection() is the check.
  */
 async function makeHandler(t, options = {}) {
@@ -26,6 +28,7 @@ async function makeHandler(t, options = {}) {
 
   let handler;
   let teardown;
+  const injectCalls = [];
   const ctx = {
     webServer: {
       register(route) {
@@ -43,7 +46,10 @@ async function makeHandler(t, options = {}) {
   };
   if (options.inject) {
     ctx.inject = (deps, callback) => {
-      assert.deepEqual(deps, ['connection', 'connection.authentication']);
+      assert.equal(deps[0], 'connection');
+      injectCalls.push(deps[1]);
+      const active = options.injectKeys || ['connection.authentication', 'connection:authentication'];
+      if (!active.includes(deps[1])) return;
       const scope = {
         connection: options.connection,
         effect(fn) {
@@ -55,6 +61,7 @@ async function makeHandler(t, options = {}) {
   }
   apply(ctx);
   t.after(() => teardown?.());
+  handler.injectCalls = injectCalls;
   return handler;
 }
 
@@ -140,6 +147,33 @@ test('0.3.0: scoped admit() throwing fails closed', async (t) => {
     inject: true,
   });
   assert.equal((await dispatch(handler)).status, 401);
+});
+
+test('0.4.0: both associated authentication key spellings are injected', async (t) => {
+  const handler = await makeHandler(t, {
+    connection: { admit: () => ({ peer: { id: 'peer-1' } }) },
+    inject: true,
+  });
+  assert.deepEqual(handler.injectCalls, ['connection.authentication', 'connection:authentication']);
+  assert.equal((await dispatch(handler)).status, 200);
+});
+
+test('0.4.0: the colon associated key scope admits when only it is active', async (t) => {
+  const handler = await makeHandler(t, {
+    connection: { admit: () => ({ peer: { id: 'peer-1' } }) },
+    inject: true,
+    injectKeys: ['connection:authentication'],
+  });
+  assert.equal((await dispatch(handler)).status, 200);
+});
+
+test('0.3.0: the dot associated key scope still admits when only it is active', async (t) => {
+  const handler = await makeHandler(t, {
+    connection: { admit: () => ({ peer: { id: 'peer-1' } }) },
+    inject: true,
+    injectKeys: ['connection.authentication'],
+  });
+  assert.equal((await dispatch(handler)).status, 200);
 });
 
 test('0.2.2: requestRejection() still authorizes and rejects without a Peer', async (t) => {

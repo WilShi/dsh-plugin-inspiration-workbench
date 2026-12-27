@@ -5,7 +5,7 @@
 
 [![npm](https://img.shields.io/npm/v/dsh-plugin-inspiration-workbench.svg)](https://www.npmjs.com/package/dsh-plugin-inspiration-workbench)
 [![license](https://img.shields.io/npm/l/dsh-plugin-inspiration-workbench.svg)](./LICENSE)
-[![dsh](https://img.shields.io/badge/dsh-0.2.2--rc.5%20%7C%200.3.0--rc.2-blue)](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin)
+[![dsh](https://img.shields.io/badge/dsh-0.4.0--rc.1%20%7C%200.3.0--rc.2-blue)](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin)
 
 DSH 一次只能打开一个会话：想同时看三条线的进展，只能来回切标签、丢掉上下文。
 这个插件把会话变成卡片：可以并排看、叠成一摞、按状态分栏、把一张卡的结论引用/流水线喂给另一张卡。
@@ -148,11 +148,14 @@ ln -s "$PWD" ~/.dsh/profiles/<profile>/node_modules/@local/dsh-inspiration-workb
 
 | DSH | 状态 |
 |---|---|
+| `0.4.0-rc.1` | ✅ 完整验证（隔离环境：Playwright 45/45，Host API 200） |
 | `0.3.0-rc.2` | ✅ 完整验证（隔离环境：Playwright 32/32，Host API 200） |
 | `0.2.2-rc.5` | ✅ 完整验证（隔离环境：Playwright 32/32，Host API 200） |
 | `0.2.2-rc.1`、`0.2.1-rc.5` | ✅ 0.14.1 及以前验证 |
 
 0.3.0 删除了两个旧接口，插件已做能力检测双轨：Host 授权优先使用 0.3 WebRoute 默认 `auth: 'required'` 交给 handler 的已认证 Peer（0.2.2 无 Peer，仍走 `connection.requestRejection()`；0.3 无 Peer 时用注入作用域里的 `connection.admit()`）；模型目录优先 `remote.models.catalog()`，旧版回退 `remote.session.modelCatalog()`。
+
+0.4.0-rc.1 把关联服务键从点号迁到冒号（`remote:session` / `remote:models` / `remote:userQuestions` / `connection:authentication`）。插件用 `ctx.get()` 同时探测两种拼写，静态 `inject` 不再写可能不存在的关联键；Host 的 `connection.admit()` 作用域同时声明两种键（0.4 静默归一化旧点号，0.2.2/0.3 只认得点号）。0.4 的 `WorkspaceView.path` 线上仍保留（实测工作区选择器显示默认环境主目录），并在缺失时为 `workspaces.environments` 的默认环境主目录回退。
 
 只支持 **web 平台**（桌面版 / 浏览器版都包含 web UI）。远程模型、模型目录和提问接口缺失时会降级：核心画布、任务和本地拓扑可用，AI 规划与对应原生能力需要宿主提供接口。
 
@@ -170,6 +173,13 @@ ln -s "$PWD" ~/.dsh/profiles/<profile>/node_modules/@local/dsh-inspiration-workb
 ---
 
 ## 更新日志 / Changelog
+
+### v0.16.0
+
+- **DSH 0.4.0-rc.1 适配**：关联服务键点号 → 冒号（`remote:session` / `remote:models` / `remote:userQuestions` / `connection:authentication`）。客户端用 `ctx.get()` 双读两种拼写，并把 `remote.session` 从静态 `inject` 移除（不会因某代不存在的键而激活失败）；Host 的 `connection.admit()` 注入作用域同时声明 `connection.authentication` 与 `connection:authentication`（0.4 静默归一化旧点号），0.2.2/0.3 的 `requestRejection()`/Peer 路径不变；提问回答也改走双读 `remote:userQuestions`。
+- **工作区环境兼容**：0.4 的 `WorkspaceView.path` 线上仍保留（实测工作区选择器正常显示默认环境主目录）；`listWorkspaces()` / 创建工作区回包在 `path` 缺失时回退读取 `workspaces.environments` 默认环境的主目录。
+- **数据安全修复**：新浏览器上下文（无 localStorage）首次加载时，`createBoard()` 末尾 `applyView()` 的初始时间戳/定时器会抢在首次 Host 同步之前，导致空布局覆盖 Host 已有卡片；恢复前清掉该时间戳与 timer，Host 布局正常恢复。
+- **验证**：`npm test` **90/90**（+9 双轨/回退单测）、`npm run build`；0.4.0-rc.1 隔离 home 下 `--dump-config` 0 skip/0 disable，`enabled:true / fiberPhase:active`，`/api/inspiration-workbench/layout` 200，Playwright `verify.mjs` **45/45**（补上真实 transcript 后 0 skip，no page errors）；方向键用例在目标方向无邻卡时尝试其他方向。
 
 ### v0.15.0
 

@@ -3568,6 +3568,14 @@ export function createBoard({ host, adapter, approvals, t, onOpenSession }) {
     approvals?.setEnabled?.(state.settings.inlineApprovals);
     if (!saved || !Array.isArray(saved.cards)) {
       hydratePending = true;
+      // createBoard() finishes with applyView(), which calls saveSoon() once
+      // before this first Host read. That timestamp/timer is not a user edit:
+      // left in place it fences off the Host copy (remote.updatedAt <=
+      // localUpdatedAt) and the pending save then overwrites a populated Host
+      // layout with an empty board in a fresh browser context (0.16.0 fix).
+      localUpdatedAt = 0;
+      clearTimeout(saveTimer);
+      saveTimer = 0;
       syncApprovalSessions();
       void (async () => {
         const applied = await syncFromRemote();

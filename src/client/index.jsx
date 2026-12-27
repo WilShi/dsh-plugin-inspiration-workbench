@@ -857,7 +857,12 @@ function WorkbenchPanel() {
   return React.createElement('div', { ref: hostRef, style: { height: '100%', minHeight: 0 } });
 }
 
-export const inject = ['slots', 'locale', 'sessions', 'layout', 'uiWorkspace', 'remote', 'remote.session', 'workspaces', 'conversation'];
+// `remote.session` is an associated-service key: 0.4.0-rc.1 renamed the
+// spelling to `remote:session` and still normalizes the old dot form. Do not
+// put either in this static list (a key an older/newer DSH never provides
+// would keep the plugin waiting); sessions.js reads them through ctx.get()
+// with both spellings.
+export const inject = ['slots', 'locale', 'sessions', 'layout', 'uiWorkspace', 'remote', 'workspaces', 'conversation'];
 
 export async function apply(ctx) {
   runtime.ctx = ctx;

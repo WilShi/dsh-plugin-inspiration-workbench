@@ -349,15 +349,25 @@ export function apply(ctx) {
 
   /**
    * 0.3.0 exposes connection.admit() but calling it from this plugin's context
-   * reads connection.authentication, which needs to be declared in the caller's
-   * inject. 0.2.2 has no connection.authentication service, so this scope stays
-   * dormant there and never blocks the plugin.
+   * reads connection:authentication, which needs to be declared in the
+   * caller's inject. 0.4.0-rc.1 renamed that associated key from a dot to a
+   * colon and keeps a silent normalization for the old spelling. Declare both
+   * scopes so 0.2.2/0.3.0 (dot only) and 0.4 (both normalize to the same
+   * service) get the admission path; a scope whose key is not provided simply
+   * stays dormant and never blocks the plugin.
    */
   let admitRequest;
-  ctx.inject?.(['connection', 'connection.authentication'], (scope) => {
+  let admitScopes = 0;
+  const bindAdmission = (scope) => {
+    admitScopes += 1;
     admitRequest = (request) => scope.connection.admit(request);
-    scope.effect?.(() => () => { admitRequest = undefined; }, 'inspiration-workbench: connection admission');
-  });
+    scope.effect?.(() => () => {
+      admitScopes -= 1;
+      if (admitScopes <= 0) admitRequest = undefined;
+    }, 'inspiration-workbench: connection admission');
+  };
+  ctx.inject?.(['connection', 'connection.authentication'], bindAdmission);
+  ctx.inject?.(['connection', 'connection:authentication'], bindAdmission);
 
   disposers.push(
     server.register({
